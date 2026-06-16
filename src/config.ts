@@ -42,6 +42,8 @@ export interface Config {
     injectTimestamp?: boolean;
     showButtons?: boolean;
     allowAutoreplyCommand?: boolean;
+    /** 全チャンネルでメンション無し応答する（許可ユーザーのみ対象。env DISCORD_AUTO_REPLY_ALL=true） */
+    autoReplyAll?: boolean;
     /**
      * 反応する他 bot の ID ホワイトリスト (設定値、事前に env で指定)。
      * - 空配列 (default) = 他 bot のメッセージには反応しない
@@ -272,6 +274,7 @@ export function loadConfig(): Config {
         process.env.AUTO_REPLY_CHANNELS?.split(',')
           .map((s) => s.trim())
           .filter(Boolean) || [],
+      autoReplyAll: process.env.DISCORD_AUTO_REPLY_ALL === 'true',
       streaming: process.env.DISCORD_STREAMING !== 'false',
       showThinking: process.env.DISCORD_SHOW_THINKING !== 'false',
       showToolUse: process.env.DISCORD_SHOW_TOOL_USE !== 'false',
