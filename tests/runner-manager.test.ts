@@ -3,19 +3,24 @@ import { RunnerManager } from '../src/runner-manager.js';
 
 // PersistentRunner をモック
 vi.mock('../src/persistent-runner.js', () => {
-  class MockPersistentRunner {
+  const { EventEmitter } = require('events');
+
+  class MockPersistentRunner extends EventEmitter {
     private alive = true;
     private currentPrompt: string | null = null;
+    private mockTimeoutAt = 0;
+    private mockMaxTimeoutAt = 0;
+    private mockTimeoutMs = 0;
 
-    constructor() {}
-
-    // EventEmitter stub for runner.on('session-invalidated', ...)
-    on(_event: string, _listener: (...args: unknown[]) => void) {
-      return this;
+    constructor() {
+      super();
     }
 
     async run(prompt: string) {
       this.currentPrompt = prompt;
+      this.mockTimeoutAt = Date.now() + 5 * 60_000;
+      this.mockMaxTimeoutAt = Date.now() + 60 * 60_000;
+      this.mockTimeoutMs = 5 * 60_000;
       return { result: `response for: ${prompt}`, sessionId: 'session-123' };
     }
 
@@ -42,15 +47,52 @@ vi.mock('../src/persistent-runner.js', () => {
       return this.alive;
     }
 
+    // テストから busy 状態を制御するためのフラグ (実体は currentItem/queue 判定)
+    busy = false;
+
+    isBusy() {
+      return this.busy;
+    }
+
     getQueueLength() {
       return 0;
     }
 
-    isBusy() {
-      return false;
+    getTimeoutState() {
+      if (!this.currentPrompt || !this.mockTimeoutAt) {
+        return { active: false };
+      }
+      return {
+        active: true,
+        timeoutAt: this.mockTimeoutAt,
+        maxTimeoutAt: this.mockMaxTimeoutAt,
+        timeoutMs: this.mockTimeoutMs,
+        remainingMs: this.mockTimeoutAt - Date.now(),
+      };
     }
 
-    setSessionId(_sessionId: string) {}
+    extendTimeout(_channelId: string | undefined, additionalMs: number) {
+      if (!this.currentPrompt || !this.mockTimeoutAt) {
+        return { ok: false, reason: 'no_active_request' as const };
+      }
+      const next = this.mockTimeoutAt + additionalMs;
+      if (next > this.mockMaxTimeoutAt) {
+        return {
+          ok: false,
+          reason: 'max_timeout_exceeded' as const,
+          maxTimeoutAt: this.mockMaxTimeoutAt,
+        };
+      }
+      this.mockTimeoutAt = next;
+      this.mockTimeoutMs += additionalMs;
+      return {
+        ok: true,
+        timeoutAt: this.mockTimeoutAt,
+        remainingMs: this.mockTimeoutAt - Date.now(),
+        timeoutMs: this.mockTimeoutMs,
+        maxTimeoutAt: this.mockMaxTimeoutAt,
+      };
+    }
   }
 
   return { PersistentRunner: MockPersistentRunner };
@@ -191,6 +233,19 @@ describe('RunnerManager', () => {
     expect(cancelled).toBe(false);
   });
 
+  it('should report hasRunner correctly before/after destroy', async () => {
+    manager = new RunnerManager({ workdir: '/test' }, { maxProcesses: 3 });
+
+    expect(manager.hasRunner('ch1')).toBe(false);
+
+    await manager.run('msg1', { channelId: 'ch1' });
+    expect(manager.hasRunner('ch1')).toBe(true);
+    expect(manager.hasRunner('ch2')).toBe(false);
+
+    manager.destroy('ch1');
+    expect(manager.hasRunner('ch1')).toBe(false);
+  });
+
   it('should shutdown all runners', async () => {
     manager = new RunnerManager({ workdir: '/test' }, { maxProcesses: 3 });
 
@@ -209,6 +264,68 @@ describe('RunnerManager', () => {
 
     const status = manager.getStatus();
     expect(status.maxProcesses).toBe(10);
+  });
+
+  // ─── Timeout extend (Issue #235) ───
+
+  it('getTimeoutState returns active=false for unknown channel', () => {
+    manager = new RunnerManager({ workdir: '/test' });
+    const state = manager.getTimeoutState('unknown-channel');
+    expect(state.active).toBe(false);
+  });
+
+  it('extendTimeout returns no_active_request for unknown channel', () => {
+    manager = new RunnerManager({ workdir: '/test' });
+    const result = manager.extendTimeout('unknown-channel', 5 * 60_000);
+    expect(result.ok).toBe(false);
+    expect(result.reason).toBe('no_active_request');
+  });
+
+  it('extendTimeout delegates to underlying runner for known channel', async () => {
+    manager = new RunnerManager({ workdir: '/test' });
+    await manager.run('msg', { channelId: 'ch1' });
+
+    const state = manager.getTimeoutState('ch1');
+    expect(state.active).toBe(true);
+    expect(state.timeoutAt).toBeGreaterThan(Date.now());
+
+    const result = manager.extendTimeout('ch1', 5 * 60_000);
+    expect(result.ok).toBe(true);
+    expect(result.timeoutMs).toBe(10 * 60_000);
+  });
+
+  it('bubbles up timeout-started / timeout-extended / timeout-cleared from runners', async () => {
+    manager = new RunnerManager({ workdir: '/test' });
+    await manager.run('msg', { channelId: 'ch1' });
+
+    const events: Array<{ name: string; payload: unknown }> = [];
+    manager.on('timeout-started', (p) => events.push({ name: 'timeout-started', payload: p }));
+    manager.on('timeout-extended', (p) => events.push({ name: 'timeout-extended', payload: p }));
+    manager.on('timeout-cleared', (p) => events.push({ name: 'timeout-cleared', payload: p }));
+
+    // pool に居る MockPersistentRunner を取り出して直接 emit させる
+    const status = manager.getStatus();
+    expect(status.channels.length).toBe(1);
+    // Mock 側を直叩きでテストする経路は internal だが、bubble の wiring を確認する目的では十分。
+    // (実際の PersistentRunner では scheduleTimeout / extendTimeout が emit する)
+    interface BubbleablePool {
+      pool: Map<
+        string,
+        { runner: { emit: (event: string, payload: unknown) => void } }
+      >;
+    }
+    const entry = (
+      manager as unknown as BubbleablePool
+    ).pool.get('ch1');
+    entry!.runner.emit('timeout-started', { channelId: 'ch1', timeoutAt: 1 });
+    entry!.runner.emit('timeout-extended', { channelId: 'ch1', timeoutAt: 2 });
+    entry!.runner.emit('timeout-cleared', { channelId: 'ch1', reason: 'completed' });
+
+    expect(events.map((e) => e.name)).toEqual([
+      'timeout-started',
+      'timeout-extended',
+      'timeout-cleared',
+    ]);
   });
 
   it('should report status correctly', async () => {
@@ -231,5 +348,59 @@ describe('RunnerManager', () => {
     expect(ch2).toBeDefined();
     expect(ch1!.idleSeconds).toBeGreaterThanOrEqual(5);
     expect(ch2!.idleSeconds).toBeLessThanOrEqual(1);
+  });
+
+  it('should not cleanup busy runners (long-running turn)', async () => {
+    const idleTimeoutMs = 10 * 60 * 1000; // 10分
+    manager = new RunnerManager({ workdir: '/test' }, { maxProcesses: 5, idleTimeoutMs });
+
+    await manager.run('msg1', { channelId: 'ch1' });
+    expect(manager.getStatus().poolSize).toBe(1);
+
+    // 長時間ターン実行中をシミュレート
+    const entry = (manager as unknown as { pool: Map<string, { runner: { busy: boolean } }> }).pool
+      .get('ch1');
+    entry!.runner.busy = true;
+
+    // アイドルタイムアウト + クリーンアップ間隔を超えて時間を進めても残る
+    vi.advanceTimersByTime(idleTimeoutMs + 5 * 60 * 1000 + 1000);
+    expect(manager.getStatus().poolSize).toBe(1);
+
+    // ターン完了後は通常どおり回収される (busy 中に lastUsed が更新されるので
+    // そこから idleTimeoutMs 経過が必要)
+    entry!.runner.busy = false;
+    vi.advanceTimersByTime(idleTimeoutMs + 5 * 60 * 1000 + 1000);
+    expect(manager.getStatus().poolSize).toBe(0);
+  });
+
+  it('should not evict busy runners (skip eviction when all busy)', async () => {
+    manager = new RunnerManager({ workdir: '/test' }, { maxProcesses: 2 });
+
+    await manager.run('msg1', { channelId: 'ch1' });
+    vi.advanceTimersByTime(1000);
+    await manager.run('msg2', { channelId: 'ch2' });
+
+    // 両方 busy にする → evict はスキップされ、プールが一時的に上限超過する
+    const pool = (manager as unknown as { pool: Map<string, { runner: { busy: boolean } }> }).pool;
+    pool.get('ch1')!.runner.busy = true;
+    pool.get('ch2')!.runner.busy = true;
+
+    vi.advanceTimersByTime(1000);
+    await manager.run('msg3', { channelId: 'ch3' });
+
+    const channelIds = manager.getStatus().channels.map((c) => c.channelId);
+    expect(channelIds).toContain('ch1');
+    expect(channelIds).toContain('ch2');
+    expect(channelIds).toContain('ch3');
+    expect(manager.getStatus().poolSize).toBe(3);
+
+    // ch1 だけ busy 解除 → 次の eviction では ch1 (最古の非busy) が選ばれる
+    pool.get('ch1')!.runner.busy = false;
+    vi.advanceTimersByTime(1000);
+    await manager.run('msg4', { channelId: 'ch4' });
+
+    const after = manager.getStatus().channels.map((c) => c.channelId);
+    expect(after).not.toContain('ch1');
+    expect(after).toContain('ch4');
   });
 });

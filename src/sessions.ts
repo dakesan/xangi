@@ -1,28 +1,83 @@
 import { readFileSync, writeFileSync, mkdirSync, existsSync } from 'fs';
 import { join, dirname } from 'path';
+import { randomUUID } from 'crypto';
 
 /**
- * セッション管理（チャンネルID → Claude CodeセッションID）
- * ファイルに永続化してプロセス再起動後も継続可能にする
+ * セッション管理（appSessionId方式）
+ *
+ * - appSessionId: xangi独自のセッションID。/new時やチャット開始時にxangi側で即確定
+ * - providerSessionId: Claude Code等のbackendが返すsessionId。応答後に後付け保存
+ *
+ * sessions.json の構造:
+ * {
+ *   "activeByContext": { "<contextKey>": "<appSessionId>" },
+ *   "sessions": { "<appSessionId>": SessionEntry }
+ * }
+ *
+ * ログファイル: logs/sessions/<appSessionId>.jsonl
  */
 
-type SessionMap = Map<string, string>;
+export type SessionScope = 'interactive' | 'scheduler';
+
+export interface AgentInfo {
+  backend: string; // 'claude-code' | 'codex' | 'gemini' | 'local-llm'
+  providerSessionId?: string;
+}
+
+export interface SessionEntry {
+  id: string; // appSessionId
+  title: string;
+  platform: string; // 'discord' | 'slack' | 'web'
+  contextKey: string; // channelId or 'web-chat'
+  scope: SessionScope;
+  bootId: string;
+  createdAt: string;
+  updatedAt: string;
+  messageCount: number;
+  agent?: AgentInfo;
+  archived: boolean;
+  /** 自走モード（auto-talk）。true のとき、agent がランダム間隔で発話を続ける */
+  autoTalk?: boolean;
+}
+
+interface SessionsFile {
+  activeByContext: Record<string, string>;
+  sessions: Record<string, SessionEntry>;
+}
 
 let sessionsPath: string | null = null;
-let sessions: SessionMap = new Map();
+let data: SessionsFile = { activeByContext: {}, sessions: {} };
+let currentBootId: string = randomUUID();
 
 /**
  * sessions.json のパスを初期化
- * @param dataDir DATA_DIR または .xangi ディレクトリ
  */
 export function initSessions(dataDir: string): void {
   sessionsPath = join(dataDir, 'sessions.json');
+  currentBootId = randomUUID();
   loadSessionsFromFile();
+  purgeSchedulerSessions();
+  pruneOldSessions(getRetentionDays());
 }
 
 /**
- * sessions.json のパスを取得
+ * 起動時のセッション保持日数を環境変数から取得。
+ * 未設定なら 0（剪定しない）。`XANGI_SESSION_RETENTION_DAYS=90` のように
+ * 日数を指定したときだけ起動時に剪定する。
+ * sessions.json は 1 エントリ数百バイト程度なので、デフォルトでは全履歴を残す。
  */
+function getRetentionDays(): number {
+  const raw = process.env.XANGI_SESSION_RETENTION_DAYS;
+  if (raw === undefined) return 0;
+  const n = Number.parseInt(raw, 10);
+  if (!Number.isFinite(n) || n < 0) return 0;
+  return n;
+}
+
+export function getBootId(): string {
+  return currentBootId;
+}
+
 export function getSessionsPath(): string {
   if (!sessionsPath) {
     throw new Error('Sessions not initialized. Call initSessions(dataDir) first.');
@@ -31,74 +86,405 @@ export function getSessionsPath(): string {
 }
 
 /**
- * ファイルからセッションを読み込む
+ * ファイルからセッションを読み込む（旧フォーマットとの後方互換あり）
  */
 function loadSessionsFromFile(): void {
   const path = getSessionsPath();
   try {
     if (existsSync(path)) {
       const raw = readFileSync(path, 'utf-8');
-      const parsed = JSON.parse(raw) as Record<string, string>;
-      sessions = new Map(Object.entries(parsed));
-      console.log(`[xangi] Loaded ${sessions.size} sessions from ${path}`);
+      const parsed = JSON.parse(raw);
+
+      // 新フォーマット検出
+      if (parsed.activeByContext && parsed.sessions) {
+        data = parsed as SessionsFile;
+      } else {
+        // 旧フォーマット: { channelId: SessionEntry | string } → 移行
+        data = { activeByContext: {}, sessions: {} };
+        for (const [key, value] of Object.entries(parsed)) {
+          const entry =
+            typeof value === 'string'
+              ? {
+                  sessionId: value,
+                  scope: 'interactive' as const,
+                  bootId: '',
+                  updatedAt: new Date().toISOString(),
+                }
+              : (value as {
+                  sessionId: string;
+                  scope?: string;
+                  bootId?: string;
+                  updatedAt?: string;
+                  title?: string;
+                  platform?: string;
+                  createdAt?: string;
+                });
+
+          const appId = generateAppSessionId();
+          data.sessions[appId] = {
+            id: appId,
+            title: (entry as { title?: string }).title || '',
+            platform: (entry as { platform?: string }).platform || 'discord',
+            contextKey: key,
+            scope: (entry.scope as SessionScope) || 'interactive',
+            bootId: entry.bootId || '',
+            createdAt:
+              (entry as { createdAt?: string }).createdAt ||
+              entry.updatedAt ||
+              new Date().toISOString(),
+            updatedAt: entry.updatedAt || new Date().toISOString(),
+            messageCount: 0,
+            agent: entry.sessionId
+              ? { backend: 'claude-code', providerSessionId: entry.sessionId }
+              : undefined,
+            archived: false,
+          };
+          data.activeByContext[key] = appId;
+        }
+        console.log(`[xangi] Migrated ${Object.keys(data.sessions).length} sessions to new format`);
+      }
+      console.log(`[xangi] Loaded ${Object.keys(data.sessions).length} sessions from ${path}`);
     }
   } catch (err) {
     console.error('[xangi] Failed to load sessions:', err);
-    sessions = new Map();
+    data = { activeByContext: {}, sessions: {} };
   }
 }
 
-/**
- * セッションをファイルに保存
- */
 function saveSessionsToFile(): void {
   const path = getSessionsPath();
   try {
     mkdirSync(dirname(path), { recursive: true });
-    const obj = Object.fromEntries(sessions);
-    writeFileSync(path, JSON.stringify(obj, null, 2) + '\n', 'utf-8');
+    writeFileSync(path, JSON.stringify(data, null, 2) + '\n', 'utf-8');
   } catch (err) {
     console.error('[xangi] Failed to save sessions:', err);
   }
 }
 
-/**
- * セッションIDを取得
- */
-export function getSession(channelId: string): string | undefined {
-  return sessions.get(channelId);
+function purgeSchedulerSessions(): void {
+  let purged = 0;
+  for (const [id, entry] of Object.entries(data.sessions)) {
+    if (entry.scope === 'scheduler') {
+      delete data.sessions[id];
+      // activeByContextからも消す
+      for (const [ctx, activeId] of Object.entries(data.activeByContext)) {
+        if (activeId === id) {
+          delete data.activeByContext[ctx];
+        }
+      }
+      purged++;
+    }
+  }
+  if (purged > 0) {
+    console.log(`[xangi] Purged ${purged} stale scheduler session(s)`);
+    saveSessionsToFile();
+  }
 }
 
 /**
- * セッションIDを設定（自動保存）
+ * `updatedAt` が `maxAgeDays` より古いセッションを sessions.json から削除する。
+ * メッセージ本体（`logs/sessions/<id>.jsonl`）は触らない — 必要なら別途ローテすること。
+ *
+ * `maxAgeDays = 0` のとき剪定をスキップ。
+ * テスト容易性のため `now` を引数で差し替え可能。
  */
-export function setSession(channelId: string, sessionId: string): void {
-  sessions.set(channelId, sessionId);
+export function pruneOldSessions(maxAgeDays: number, now: number = Date.now()): number {
+  if (maxAgeDays <= 0) return 0;
+  const cutoff = now - maxAgeDays * 86_400_000;
+  let pruned = 0;
+  for (const [id, entry] of Object.entries(data.sessions)) {
+    const t = Date.parse(entry.updatedAt);
+    if (Number.isNaN(t) || t >= cutoff) continue;
+    delete data.sessions[id];
+    for (const [ctx, activeId] of Object.entries(data.activeByContext)) {
+      if (activeId === id) {
+        delete data.activeByContext[ctx];
+      }
+    }
+    pruned++;
+  }
+  if (pruned > 0) {
+    console.log(
+      `[xangi] Pruned ${pruned} session(s) older than ${maxAgeDays} day(s) from sessions.json`
+    );
+    saveSessionsToFile();
+  }
+  return pruned;
+}
+
+/**
+ * appSessionIdを生成（ULID風の時刻ソート可能なID）
+ */
+function generateAppSessionId(): string {
+  const ts = Date.now().toString(36).padStart(9, '0');
+  const rand = randomUUID().replace(/-/g, '').slice(0, 8);
+  return `${ts}_${rand}`;
+}
+
+// ─── Public API ───
+
+/**
+ * contextKey(channelId等)からアクティブなappSessionIdを取得
+ */
+export function getActiveSessionId(contextKey: string): string | undefined {
+  return data.activeByContext[contextKey];
+}
+
+/**
+ * appSessionIdからセッション情報を取得
+ */
+export function getSessionEntry(appSessionId: string): SessionEntry | undefined {
+  return data.sessions[appSessionId];
+}
+
+/**
+ * contextKeyからアクティブセッションのproviderSessionIdを取得（--resume用）
+ */
+export function getProviderSessionId(contextKey: string): string | undefined {
+  const appId = data.activeByContext[contextKey];
+  if (!appId) return undefined;
+  return data.sessions[appId]?.agent?.providerSessionId;
+}
+
+/**
+ * 後方互換: getSession(channelId) → providerSessionId
+ */
+export function getSession(channelId: string): string | undefined {
+  return getProviderSessionId(channelId);
+}
+
+/**
+ * Web セッション用の contextKey プレフィックス
+ *
+ * 各 Web セッションは `web-chat:<appSessionId>` を contextKey として持つことで、
+ * ランナー / providerSession / activeByContext がセッション単位で独立する。
+ */
+export const WEB_CHAT_CONTEXT_PREFIX = 'web-chat:';
+
+/**
+ * Web 用のセッションを作成する。contextKey は `web-chat:<appSessionId>` で自動生成。
+ * 同時に複数の Web セッションを保持・操作できる。
+ */
+export function createWebSession(opts: { title?: string; backend?: string } = {}): string {
+  const appId = generateAppSessionId();
+  const ctxKey = `${WEB_CHAT_CONTEXT_PREFIX}${appId}`;
+  const now = new Date().toISOString();
+
+  data.sessions[appId] = {
+    id: appId,
+    title: opts.title || '',
+    platform: 'web',
+    contextKey: ctxKey,
+    scope: 'interactive',
+    bootId: currentBootId,
+    createdAt: now,
+    updatedAt: now,
+    messageCount: 0,
+    agent: opts.backend ? { backend: opts.backend } : undefined,
+    archived: false,
+  };
+  data.activeByContext[ctxKey] = appId;
+  saveSessionsToFile();
+  return appId;
+}
+
+/**
+ * 新しいセッションを作成してアクティブにする
+ */
+export function createSession(
+  contextKey: string,
+  opts: {
+    platform?: string;
+    scope?: SessionScope;
+    title?: string;
+    backend?: string;
+  } = {}
+): string {
+  const appId = generateAppSessionId();
+  const now = new Date().toISOString();
+
+  data.sessions[appId] = {
+    id: appId,
+    title: opts.title || '',
+    platform: opts.platform || 'discord',
+    contextKey,
+    scope: opts.scope || 'interactive',
+    bootId: currentBootId,
+    createdAt: now,
+    updatedAt: now,
+    messageCount: 0,
+    agent: opts.backend ? { backend: opts.backend } : undefined,
+    archived: false,
+  };
+  data.activeByContext[contextKey] = appId;
+  saveSessionsToFile();
+  return appId;
+}
+
+/**
+ * セッションにproviderSessionIdを後付け保存
+ */
+export function setProviderSessionId(
+  appSessionId: string,
+  providerSessionId: string,
+  backend?: string
+): void {
+  const entry = data.sessions[appSessionId];
+  if (!entry) return;
+  entry.agent = {
+    backend: backend || entry.agent?.backend || 'claude-code',
+    providerSessionId,
+  };
+  entry.updatedAt = new Date().toISOString();
   saveSessionsToFile();
 }
 
 /**
- * セッションを削除（自動保存）
+ * 後方互換: setSession(channelId, providerSessionId, scope)
+ * アクティブセッションが無ければ新規作成、あれば更新
  */
-export function deleteSession(channelId: string): boolean {
-  const deleted = sessions.delete(channelId);
-  if (deleted) {
-    saveSessionsToFile();
+export function setSession(
+  channelId: string,
+  providerSessionId: string,
+  scope: SessionScope = 'interactive'
+): void {
+  let appId = data.activeByContext[channelId];
+  if (!appId || !data.sessions[appId]) {
+    appId = createSession(channelId, { scope });
   }
-  return deleted;
+  setProviderSessionId(appId, providerSessionId);
 }
 
 /**
- * 全セッションをクリア（テスト用）
+ * セッションのタイトルを更新
  */
-export function clearSessions(): void {
-  sessions.clear();
-  sessionsPath = null;
+export function updateSessionTitle(appSessionId: string, title: string): void {
+  const entry = data.sessions[appSessionId];
+  if (!entry) return;
+  entry.title = title;
+  entry.updatedAt = new Date().toISOString();
+  saveSessionsToFile();
+}
+
+/**
+ * セッションのメッセージ数をインクリメント
+ */
+export function incrementMessageCount(appSessionId: string): void {
+  const entry = data.sessions[appSessionId];
+  if (!entry) return;
+  entry.messageCount++;
+  entry.updatedAt = new Date().toISOString();
+  saveSessionsToFile();
+}
+
+/**
+ * セッションをアーカイブ
+ */
+export function archiveSession(appSessionId: string): void {
+  const entry = data.sessions[appSessionId];
+  if (!entry) return;
+  entry.archived = true;
+  // activeByContextから外す
+  for (const [ctx, id] of Object.entries(data.activeByContext)) {
+    if (id === appSessionId) {
+      delete data.activeByContext[ctx];
+    }
+  }
+  saveSessionsToFile();
+}
+
+/**
+ * 既存セッションを指定contextKeyのアクティブにする（resume用）
+ */
+export function activateSession(contextKey: string, appSessionId: string): void {
+  data.activeByContext[contextKey] = appSessionId;
+  const entry = data.sessions[appSessionId];
+  if (entry) {
+    entry.archived = false;
+    entry.updatedAt = new Date().toISOString();
+  }
+  saveSessionsToFile();
+}
+
+/**
+ * セッションの autoTalk フラグを設定
+ */
+export function setAutoTalk(appSessionId: string, enabled: boolean): boolean {
+  const entry = data.sessions[appSessionId];
+  if (!entry) return false;
+  entry.autoTalk = enabled;
+  entry.updatedAt = new Date().toISOString();
+  saveSessionsToFile();
+  return true;
+}
+
+/**
+ * autoTalk=true の全セッション一覧
+ */
+export function listAutoTalkSessions(): SessionEntry[] {
+  return Object.values(data.sessions).filter((s) => !s.archived && s.autoTalk === true);
+}
+
+/**
+ * セッションを完全削除（sessions.jsonから消す）
+ */
+export function removeSession(appSessionId: string): void {
+  delete data.sessions[appSessionId];
+  for (const [ctx, id] of Object.entries(data.activeByContext)) {
+    if (id === appSessionId) {
+      delete data.activeByContext[ctx];
+    }
+  }
+  saveSessionsToFile();
+}
+
+/**
+ * セッションを削除（/newで使う）
+ */
+export function deleteSession(channelId: string): boolean {
+  const appId = data.activeByContext[channelId];
+  if (appId) {
+    delete data.activeByContext[channelId];
+    saveSessionsToFile();
+    return true;
+  }
+  return false;
+}
+
+/**
+ * アクティブなappSessionIdを取得。無ければ新規作成
+ */
+export function ensureSession(
+  contextKey: string,
+  opts?: { platform?: string; scope?: SessionScope; backend?: string }
+): string {
+  const existing = data.activeByContext[contextKey];
+  if (existing && data.sessions[existing]) {
+    return existing;
+  }
+  return createSession(contextKey, opts);
+}
+
+/**
+ * 全セッション一覧（サイドバー用）
+ */
+export function listAllSessions(): SessionEntry[] {
+  return Object.values(data.sessions)
+    .filter((s) => !s.archived)
+    .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
 }
 
 /**
  * セッション数を取得
  */
 export function getSessionCount(): number {
-  return sessions.size;
+  return Object.keys(data.sessions).length;
+}
+
+/**
+ * 全セッションをクリア（テスト用）
+ */
+export function clearSessions(): void {
+  data = { activeByContext: {}, sessions: {} };
+  sessionsPath = null;
 }

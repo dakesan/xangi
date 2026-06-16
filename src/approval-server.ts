@@ -131,3 +131,35 @@ export function stopApprovalServer(): void {
 export function getApprovalServerPort(): number {
   return parseInt(process.env.APPROVAL_SERVER_PORT || String(DEFAULT_PORT), 10);
 }
+
+/**
+ * 承認サーバーにHTTPリクエストを送ってツール実行の承認を得る
+ * Local LLMバックエンドから呼ばれる（Claude Codeと同じ承認サーバーを使用）
+ */
+export async function checkApprovalServer(
+  toolName: string,
+  toolInput: Record<string, unknown>
+): Promise<'allow' | 'deny'> {
+  const port = getApprovalServerPort();
+  try {
+    const body = JSON.stringify({
+      tool_name: toolName,
+      tool_input: toolInput,
+      hook_event_name: 'PreToolUse',
+    });
+    const response = await fetch(`http://127.0.0.1:${port}/hooks/pre-tool-use`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body,
+    });
+    const result = (await response.json()) as Record<string, unknown>;
+    const output = result.hookSpecificOutput as Record<string, unknown> | undefined;
+    if (output?.permissionDecision === 'deny') {
+      return 'deny';
+    }
+    return 'allow';
+  } catch {
+    // 承認サーバーに接続できない場合は許可（fail-open）
+    return 'allow';
+  }
+}

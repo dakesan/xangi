@@ -1,33 +1,129 @@
 import { App, LogLevel } from '@slack/bolt';
 import type { WebClient } from '@slack/web-api';
 import type { Config } from './config.js';
-import type { AgentRunner } from './agent-runner.js';
+import type { AgentRunner, RunResult } from './agent-runner.js';
 import { processManager } from './process-manager.js';
 import type { Skill } from './skills.js';
 import { formatSkillList } from './skills.js';
+import { downloadFile, buildAttachmentResult, buildPromptWithAttachments } from './file-utils.js';
+import { loadSettings, formatSettings } from './settings.js';
+import { TIMEOUT_EXTEND_ENABLED } from './constants.js';
+import { threadIdFor, turnIdFor } from './events-emitter.js';
+import { runWithBubbleEvents } from './bubble-events-runner.js';
+import { StreamSession } from './stream-session.js';
+import { registerStreamFinalizer } from './stream-finalizer.js';
+import { formatAgentErrorForUser } from './errors.js';
+import { ensureSession, getActiveSessionId } from './sessions.js';
 import {
-  downloadFile,
-  extractFilePaths,
-  stripFilePaths,
-  buildPromptWithAttachments,
-} from './file-utils.js';
-import { loadSettings, saveSettings, formatSettings } from './settings.js';
-import { STREAM_UPDATE_INTERVAL_MS } from './constants.js';
+  attachPlatformMessageIdToLast,
+  findEntryByPlatformMessageId,
+  updateMessageContent as updateTranscriptContent,
+  deleteMessage as deleteTranscriptMessage,
+} from './transcript-logger.js';
+import type { KnownBlock } from '@slack/types';
 
-// セッション管理（sessionKey → セッションID）
-// sessionKey = channelId (non-threaded) or channelId:threadTs (threaded)
+/** 残り時間を mm:ss でフォーマット */
+function formatRemaining(remainingMs: number): string {
+  const sec = Math.max(0, Math.floor(remainingMs / 1000));
+  const mm = Math.floor(sec / 60);
+  const ss = sec % 60;
+  return `${mm}:${String(ss).padStart(2, '0')}`;
+}
+
+/**
+ * Slack Block Kit: 処理中ボタン (Stop / 延長 / 残り MM:SS の順)
+ *
+ * timeout 未指定なら従来通り Stop のみ。
+ * extendEnabled=false (TIMEOUT_EXTEND_ENABLED=false) や canExtend=false (上限到達) なら
+ * 延長ボタンを出さない。
+ */
+function createSlackProcessingBlocks(timeout?: {
+  remainingMs: number;
+  canExtend: boolean;
+  extendEnabled: boolean;
+}): KnownBlock[] {
+  const elements: Array<{
+    type: 'button';
+    text: { type: 'plain_text'; text: string };
+    action_id: string;
+    style?: 'primary' | 'danger';
+  }> = [];
+  elements.push({
+    type: 'button',
+    text: { type: 'plain_text', text: 'Stop' },
+    action_id: 'xangi_stop',
+    style: 'danger',
+  });
+  if (timeout) {
+    if (timeout.extendEnabled && timeout.canExtend) {
+      elements.push({
+        type: 'button',
+        text: { type: 'plain_text', text: '延長' },
+        action_id: 'xangi_extend',
+        style: 'primary',
+      });
+    }
+    const isWarn = timeout.remainingMs <= 30_000;
+    elements.push({
+      type: 'button',
+      text: { type: 'plain_text', text: `⏱ ${formatRemaining(timeout.remainingMs)}` },
+      action_id: 'xangi_timeout_display',
+      ...(isWarn && { style: 'danger' as const }),
+    });
+  }
+  return [{ type: 'actions', elements }];
+}
+
+/** チャンネルの現在のタイムアウト状態から UI 用に整形 (top-level 版) */
+function getSlackTimeoutInfoFor(
+  agentRunner: AgentRunner,
+  channelId: string
+): { remainingMs: number; canExtend: boolean; extendEnabled: boolean } | undefined {
+  const state = agentRunner.getTimeoutState?.(channelId);
+  if (!state?.active || state.timeoutAt == null) return undefined;
+  const remainingMs = Math.max(0, state.timeoutAt - Date.now());
+  // 延長 = 残り時間を 2 倍。残り時間を一度加算しても max を越えないか判定
+  const canExtend =
+    state.maxTimeoutAt != null && state.timeoutAt + remainingMs <= state.maxTimeoutAt;
+  return { remainingMs, canExtend, extendEnabled: TIMEOUT_EXTEND_ENABLED };
+}
+
+/** Slack Block Kit: New Sessionボタン */
+function createSlackCompletedBlocks(): KnownBlock[] {
+  return [
+    {
+      type: 'actions',
+      elements: [
+        {
+          type: 'button',
+          text: { type: 'plain_text', text: 'New' },
+          action_id: 'xangi_new',
+        },
+      ],
+    },
+  ];
+}
+
+// セッション管理（チャンネルID → セッションID）
 const sessions = new Map<string, string>();
 
-// 最後のBotメッセージ（sessionKey → メッセージts）
+// 最後のBotメッセージ（チャンネルID → メッセージts）
 const lastBotMessages = new Map<string, string>();
 
 /**
- * Compute session key from channelId and optional threadTs.
- * Returns "channelId:threadTs" for threaded messages, or "channelId" for non-threaded.
+ * 処理中の Slack メッセージ管理 (タイムアウト UI 更新用)
+ * channelId -> { messageTs, threadTs, intervalId }。
+ * runner の timeout-* イベントで残り時間 / +5m ブロックを 10 秒間隔で chat.update する。
  */
-function computeSessionKey(channelId: string, threadTs?: string): string {
-  return threadTs ? `${channelId}:${threadTs}` : channelId;
-}
+type SlackProcessingEntry = {
+  messageTs: string;
+  threadTs?: string;
+  currentText: string;
+  intervalId?: NodeJS.Timeout;
+  /** タイムアウト UI が表示開始された時刻 (最小表示時間判定用) */
+  startedAt?: number;
+};
+const slackProcessingMessages = new Map<string, SlackProcessingEntry>();
 
 // Slack メッセージバイト数制限（chat.updateはバイト数で制限される）
 const SLACK_MAX_TEXT_BYTES = 3900;
@@ -148,48 +244,7 @@ function splitTextByBytes(text: string, maxBytes: number): string[] {
 }
 
 // メッセージ削除の共通関数
-/**
- * AIの応答から SYSTEM_COMMAND: を検知して実行
- */
-function handleSystemCommands(text: string, runner?: AgentRunner): void {
-  const commands = text.match(/^SYSTEM_COMMAND:(.+)$/gm);
-  if (!commands) return;
-
-  for (const cmd of commands) {
-    const action = cmd.replace('SYSTEM_COMMAND:', '').trim();
-
-    if (action === 'restart') {
-      const settings = loadSettings();
-      if (!settings.autoRestart) {
-        console.log('[slack] Restart requested but autoRestart is disabled');
-        continue;
-      }
-      console.log('[slack] Restart requested by agent, restarting in 1s...');
-      setTimeout(() => {
-        runner?.shutdown?.();
-        process.exit(0);
-      }, 1000);
-      return;
-    }
-
-    const setMatch = action.match(/^set\s+(\w+)=(.*)/);
-    if (setMatch) {
-      const [, key, value] = setMatch;
-      if (key === 'autoRestart') {
-        const enabled = value === 'true';
-        saveSettings({ autoRestart: enabled });
-        console.log(`[slack] autoRestart ${enabled ? 'enabled' : 'disabled'} by agent`);
-      }
-    }
-  }
-}
-
-async function deleteMessage(
-  client: WebClient,
-  channelId: string,
-  sessionKey: string,
-  arg: string
-): Promise<string> {
+async function deleteMessage(client: WebClient, channelId: string, arg: string): Promise<string> {
   let messageTs: string | undefined;
 
   if (arg) {
@@ -203,7 +258,7 @@ async function deleteMessage(
       return '無効な形式です。メッセージリンクまたは ts を指定してください';
     }
   } else {
-    messageTs = lastBotMessages.get(sessionKey);
+    messageTs = lastBotMessages.get(channelId);
     if (!messageTs) {
       return '削除できるメッセージがありません';
     }
@@ -215,363 +270,13 @@ async function deleteMessage(
       ts: messageTs,
     });
     if (!arg) {
-      lastBotMessages.delete(sessionKey);
+      lastBotMessages.delete(channelId);
     }
     return '🗑️ メッセージを削除しました';
   } catch (err) {
     console.error('[slack] Failed to delete message:', err);
     return 'メッセージの削除に失敗しました';
   }
-}
-
-// User name cache for history display
-const userNameCache = new Map<string, string>();
-
-async function resolveUserName(client: WebClient, userId: string): Promise<string> {
-  const cached = userNameCache.get(userId);
-  if (cached) return cached;
-  try {
-    const info = await client.users.info({ user: userId });
-    const name =
-      (info.user as { display_name?: string; real_name?: string; name?: string })?.display_name ||
-      (info.user as { real_name?: string })?.real_name ||
-      (info.user as { name?: string })?.name ||
-      userId;
-    userNameCache.set(userId, name);
-    return name;
-  } catch {
-    return userId;
-  }
-}
-
-/**
- * Handle !slack commands from user input or AI response.
- * Returns { handled, response?, feedback? } similar to Discord's handleDiscordCommand().
- */
-async function handleSlackCommand(
-  text: string,
-  client: WebClient,
-  channelId: string,
-  sessionKey: string,
-  _threadTs?: string
-): Promise<{ handled: boolean; response?: string; feedback?: boolean }> {
-  // !slack send <#channelId> [thread:<ts>] message
-  const sendMatch = text.match(
-    /^!slack\s+send\s+<#([A-Z0-9]+)(?:\|[^>]*)?>(?:\s+thread:(\S+))?\s+(.+)$/s
-  );
-  if (sendMatch) {
-    const [, targetChannel, targetThreadTs, content] = sendMatch;
-    try {
-      const chunks = splitTextByBytes(content, SLACK_MAX_TEXT_BYTES);
-      for (const chunk of chunks) {
-        await client.chat.postMessage({
-          channel: targetChannel,
-          text: chunk,
-          ...(targetThreadTs && { thread_ts: targetThreadTs }),
-        });
-      }
-      console.log(
-        `[slack] Sent message to ${targetChannel} (${chunks.length} chunk(s))${targetThreadTs ? ` in thread ${targetThreadTs}` : ''}`
-      );
-      return { handled: true, response: `✅ <#${targetChannel}> に送信しました` };
-    } catch (err) {
-      console.error(`[slack] Failed to send message to channel: ${targetChannel}`, err);
-      return { handled: true, response: `❌ <#${targetChannel}> への送信に失敗しました` };
-    }
-  }
-
-  // !slack channels
-  if (/^!slack\s+channels$/.test(text)) {
-    try {
-      const allChannels: Array<{ id: string; name: string; is_private: boolean }> = [];
-      let cursor: string | undefined;
-      do {
-        const result = await client.conversations.list({
-          types: 'public_channel,private_channel',
-          exclude_archived: true,
-          limit: 200,
-          ...(cursor && { cursor }),
-        });
-        const channels = (result.channels || []) as Array<{
-          id?: string;
-          name?: string;
-          is_private?: boolean;
-        }>;
-        for (const ch of channels) {
-          if (ch.id && ch.name) {
-            allChannels.push({ id: ch.id, name: ch.name, is_private: ch.is_private || false });
-          }
-        }
-        cursor = (result.response_metadata as { next_cursor?: string })?.next_cursor || undefined;
-      } while (cursor);
-
-      const channelList = allChannels
-        .map((ch) => `- ${ch.is_private ? '🔒' : '#'}${ch.name} (<#${ch.id}>)`)
-        .join('\n');
-      return {
-        handled: true,
-        response: `📺 チャンネル一覧（${allChannels.length}件）:\n${channelList}`,
-        feedback: true,
-      };
-    } catch (err) {
-      console.error('[slack] Failed to list channels:', err);
-      return { handled: true, response: '❌ チャンネル一覧の取得に失敗しました', feedback: true };
-    }
-  }
-
-  // !slack history [N] [offset:N] [<#channelId>]
-  const historyMatch = text.match(
-    /^!slack\s+history(?:\s+(\d+))?(?:\s+offset:(\d+))?(?:\s+<#([A-Z0-9]+)(?:\|[^>]*)?>)?$/
-  );
-  if (historyMatch) {
-    const count = Math.min(parseInt(historyMatch[1] || '10', 10), 100);
-    const offset = parseInt(historyMatch[2] || '0', 10);
-    const targetChannelId = historyMatch[3] || channelId;
-    try {
-      let latest: string | undefined;
-
-      // offset: skip messages to go further back
-      if (offset > 0) {
-        const skipResult = await client.conversations.history({
-          channel: targetChannelId,
-          limit: offset,
-        });
-        const skipMessages = (skipResult.messages || []) as Array<{ ts?: string }>;
-        if (skipMessages.length > 0) {
-          latest = skipMessages[skipMessages.length - 1].ts;
-        }
-      }
-
-      const result = await client.conversations.history({
-        channel: targetChannelId,
-        limit: count,
-        ...(latest && { latest }),
-      });
-
-      const messages = (result.messages || []) as Array<{
-        ts?: string;
-        text?: string;
-        user?: string;
-        bot_id?: string;
-        username?: string;
-      }>;
-
-      const formattedMessages: string[] = [];
-      for (const msg of [...messages].reverse()) {
-        const ts = msg.ts ? parseFloat(msg.ts) : 0;
-        const time = new Date(ts * 1000).toLocaleString('ja-JP', { timeZone: 'Asia/Tokyo' });
-        let userName = msg.username || 'unknown';
-        if (msg.user) {
-          userName = await resolveUserName(client, msg.user);
-        } else if (msg.bot_id) {
-          userName = `bot:${msg.bot_id}`;
-        }
-        const content = (msg.text || '(添付ファイルのみ)').slice(0, 200);
-        formattedMessages.push(`[${time}] ${userName}: ${content}`);
-      }
-
-      const rangeStart = offset;
-      const rangeEnd = offset + messages.length;
-      const offsetLabel =
-        offset > 0 ? `${rangeStart}〜${rangeEnd}件目` : `最新${messages.length}件`;
-
-      return {
-        handled: true,
-        response: `📺 <#${targetChannelId}> のチャンネル履歴（${offsetLabel}）:\n${formattedMessages.join('\n')}`,
-        feedback: true,
-      };
-    } catch (err) {
-      console.error('[slack] Failed to fetch history:', err);
-      return { handled: true, response: '❌ 履歴の取得に失敗しました', feedback: true };
-    }
-  }
-
-  // !slack search keyword
-  const searchMatch = text.match(/^!slack\s+search\s+(.+)$/);
-  if (searchMatch) {
-    const keyword = searchMatch[1].trim();
-    try {
-      const result = await client.conversations.history({
-        channel: channelId,
-        limit: 100,
-      });
-
-      const messages = (result.messages || []) as Array<{
-        ts?: string;
-        text?: string;
-        user?: string;
-        bot_id?: string;
-        username?: string;
-      }>;
-
-      const matched = messages.filter(
-        (m) => m.text && m.text.toLowerCase().includes(keyword.toLowerCase())
-      );
-
-      if (matched.length > 0) {
-        const results: string[] = [];
-        for (const msg of matched.slice(0, 10)) {
-          const ts = msg.ts ? parseFloat(msg.ts) : 0;
-          const time = new Date(ts * 1000).toLocaleString('ja-JP', { timeZone: 'Asia/Tokyo' });
-          let userName = msg.username || 'unknown';
-          if (msg.user) {
-            userName = await resolveUserName(client, msg.user);
-          }
-          results.push(`[${time}] ${userName}: ${(msg.text || '').slice(0, 200)}`);
-        }
-        return {
-          handled: true,
-          response: `🔍 「${keyword}」の検索結果 (${matched.length}件):\n${results.join('\n')}`,
-          feedback: true,
-        };
-      }
-
-      return {
-        handled: true,
-        response: `🔍 「${keyword}」に一致するメッセージが見つかりませんでした`,
-        feedback: true,
-      };
-    } catch (err) {
-      console.error('[slack] Failed to search messages:', err);
-      return { handled: true, response: '❌ 検索に失敗しました', feedback: true };
-    }
-  }
-
-  // !slack delete [ts/link]
-  const deleteMatch = text.match(/^!slack\s+delete(?:\s+(.+))?$/);
-  if (deleteMatch) {
-    const arg = (deleteMatch[1] || '').trim();
-    const result = await deleteMessage(client, channelId, sessionKey, arg);
-    return { handled: true, response: result, feedback: true };
-  }
-
-  // !slack topic <#channelId> text
-  const topicMatch = text.match(/^!slack\s+topic\s+<#([A-Z0-9]+)(?:\|[^>]*)?>(?:\s+(.+))?$/s);
-  if (topicMatch) {
-    const [, targetChannel, topic] = topicMatch;
-    if (!topic || !topic.trim()) {
-      return { handled: true, response: '❌ トピックのテキストを指定してください', feedback: true };
-    }
-    try {
-      await client.conversations.setTopic({
-        channel: targetChannel,
-        topic: topic.trim(),
-      });
-      console.log(`[slack] Set topic of ${targetChannel} to "${topic.trim()}"`);
-      return {
-        handled: true,
-        response: `✅ <#${targetChannel}> のトピックを更新しました`,
-        feedback: true,
-      };
-    } catch (err) {
-      console.error('[slack] Failed to set topic:', err);
-      return { handled: true, response: '❌ トピックの設定に失敗しました', feedback: true };
-    }
-  }
-
-  return { handled: false };
-}
-
-/**
- * Scan AI response text for !slack commands and execute them.
- * Skips commands inside code blocks.
- * !slack send supports multi-line messages (absorbs lines until next command).
- * Returns feedback results array for re-injection.
- */
-async function handleSlackCommandsInResponse(
-  text: string,
-  client: WebClient,
-  channelId: string,
-  sessionKey: string,
-  threadTs?: string
-): Promise<string[]> {
-  const lines = text.split('\n');
-  let inCodeBlock = false;
-  let i = 0;
-  const feedbackResults: string[] = [];
-
-  while (i < lines.length) {
-    const line = lines[i];
-
-    // Track code block open/close
-    if (line.trim().startsWith('```')) {
-      inCodeBlock = !inCodeBlock;
-      i++;
-      continue;
-    }
-
-    // Skip inside code blocks
-    if (inCodeBlock) {
-      i++;
-      continue;
-    }
-
-    const trimmed = line.trim();
-
-    // !slack send multi-line support (absorb lines until next command)
-    const sendMatch = trimmed.match(
-      /^!slack\s+send\s+<#([A-Z0-9]+)(?:\|[^>]*)?>(?:\s+thread:(\S+))?\s*(.*)/
-    );
-    if (sendMatch) {
-      const [, targetChannel, targetThreadTs, firstLineContent] = sendMatch;
-      const restContent = firstLineContent ?? '';
-
-      // Absorb subsequent lines until next !slack or !schedule command
-      const bodyLines: string[] = restContent.trim() ? [restContent] : [];
-      let inBodyCodeBlock = false;
-      i++;
-      while (i < lines.length) {
-        const bodyLine = lines[i];
-        if (bodyLine.trim().startsWith('```')) {
-          inBodyCodeBlock = !inBodyCodeBlock;
-        }
-        if (
-          !inBodyCodeBlock &&
-          (bodyLine.trim().startsWith('!slack ') || bodyLine.trim().startsWith('!schedule'))
-        ) {
-          break;
-        }
-        bodyLines.push(bodyLine);
-        i++;
-      }
-      const fullMessage = bodyLines.join('\n').trim();
-      if (fullMessage) {
-        const threadPart = targetThreadTs ? ` thread:${targetThreadTs}` : '';
-        const commandText = `!slack send <#${targetChannel}>${threadPart} ${fullMessage}`;
-        console.log(
-          `[slack] Processing slack command from response: ${commandText.slice(0, 80)}...`
-        );
-        const result = await handleSlackCommand(
-          commandText,
-          client,
-          channelId,
-          sessionKey,
-          threadTs
-        );
-        if (result.handled && result.response) {
-          if (result.feedback) {
-            feedbackResults.push(result.response);
-          }
-        }
-      }
-      continue; // i already points to next command line
-    }
-
-    // Other !slack commands (channels, search, history, delete, topic)
-    if (trimmed.startsWith('!slack ')) {
-      console.log(`[slack] Processing slack command from response: ${trimmed.slice(0, 80)}...`);
-      const result = await handleSlackCommand(trimmed, client, channelId, sessionKey, threadTs);
-      if (result.handled && result.response) {
-        if (result.feedback) {
-          feedbackResults.push(result.response);
-        }
-      }
-    }
-
-    i++;
-  }
-
-  return feedbackResults;
 }
 
 import type { Scheduler } from './scheduler.js';
@@ -599,13 +304,97 @@ export async function startSlackBot(options: SlackChannelOptions): Promise<void>
     logLevel: LogLevel.INFO,
   });
 
+  // ボタンアクション: Stop
+  app.action('xangi_stop', async ({ ack, body }) => {
+    await ack();
+    const channelId = body.channel?.id;
+    if (!channelId) return;
+    const userId = body.user?.id;
+    if (
+      !config.slack.allowedUsers?.includes('*') &&
+      userId &&
+      !config.slack.allowedUsers?.includes(userId)
+    ) {
+      return;
+    }
+    const stopped = processManager.stop(channelId) || agentRunner.cancel?.(channelId) || false;
+    if (!stopped) {
+      console.log(`[slack] No running task to stop for channel ${channelId}`);
+    }
+  });
+
+  // ボタンアクション: タイムアウト延長 (残り時間を 2 倍にする)
+  app.action('xangi_extend', async ({ ack, body, client: actionClient }) => {
+    await ack();
+    const channelId = body.channel?.id;
+    if (!channelId) return;
+    const userId = body.user?.id;
+    if (
+      !config.slack.allowedUsers?.includes('*') &&
+      userId &&
+      !config.slack.allowedUsers?.includes(userId)
+    ) {
+      return;
+    }
+    // additionalMs を省略して runner 側の「残り時間 2 倍」デフォルト挙動を使う
+    const result = agentRunner.extendTimeout?.(channelId) ?? {
+      ok: false,
+      reason: 'unsupported' as const,
+    };
+    if (!result.ok) {
+      const text =
+        result.reason === 'max_timeout_exceeded'
+          ? '⏱ 上限に達したため延長できません'
+          : result.reason === 'no_active_request'
+            ? '⏱ 処理中のリクエストがありません'
+            : '⏱ このバックエンドでは延長できません';
+      await actionClient.chat
+        .postEphemeral({ channel: channelId, user: userId || '', text })
+        .catch(() => {});
+    }
+    // 成功時はメッセージ自体は timeout-extended イベント listener で update される
+  });
+
+  // 表示専用ボタン (残り時間バッジ): クリック無視
+  app.action('xangi_timeout_display', async ({ ack }) => {
+    await ack();
+  });
+
+  // ボタンアクション: New Session
+  app.action('xangi_new', async ({ ack, body, client: actionClient }) => {
+    await ack();
+    const channelId = body.channel?.id;
+    if (!channelId) return;
+    const userId = body.user?.id;
+    if (
+      !config.slack.allowedUsers?.includes('*') &&
+      userId &&
+      !config.slack.allowedUsers?.includes(userId)
+    ) {
+      return;
+    }
+    sessions.delete(channelId);
+    agentRunner.destroy?.(channelId);
+    // ボタンを消す
+    if ('message' in body && body.message) {
+      await actionClient.chat
+        .update({
+          channel: channelId,
+          ts: (body.message as { ts: string }).ts,
+          text: (body.message as { text?: string }).text || '✅',
+          blocks: [],
+        })
+        .catch(() => {});
+    }
+  });
+
   // メンション時の処理
   app.event('app_mention', async ({ event, say, client }) => {
     const userId = event.user;
     if (!userId) return;
 
-    // 許可リストチェック（空の場合は全ユーザー許可）
-    if (config.slack.allowedUsers?.length && !config.slack.allowedUsers.includes(userId)) {
+    // 許可リストチェック
+    if (!config.slack.allowedUsers?.includes('*') && !config.slack.allowedUsers?.includes(userId)) {
       console.log(`[slack] Unauthorized user: ${userId}`);
       return;
     }
@@ -637,11 +426,10 @@ export async function startSlackBot(options: SlackChannelOptions): Promise<void>
 
     const channelId = event.channel;
     const threadTs = config.slack.replyInThread ? event.thread_ts || event.ts : undefined;
-    const sessionKey = computeSessionKey(channelId, threadTs);
 
     // セッションクリアコマンド
-    if (['!new', 'new', '/new', '!clear', 'clear', '/clear'].includes(text)) {
-      sessions.delete(sessionKey);
+    if (['!new', 'new', '/new'].includes(text)) {
+      sessions.delete(channelId);
       await say({
         text: '🆕 新しいセッションを開始しました',
         ...(threadTs && { thread_ts: threadTs }),
@@ -651,7 +439,7 @@ export async function startSlackBot(options: SlackChannelOptions): Promise<void>
 
     // 停止コマンド
     if (['!stop', 'stop', '/stop'].includes(text)) {
-      const stopped = processManager.stop(sessionKey) || agentRunner.cancel?.(sessionKey) || false;
+      const stopped = processManager.stop(channelId) || agentRunner.cancel?.(channelId) || false;
       await say({
         text: stopped ? '🛑 タスクを停止しました' : '実行中のタスクはありません',
         ...(threadTs && { thread_ts: threadTs }),
@@ -662,32 +450,12 @@ export async function startSlackBot(options: SlackChannelOptions): Promise<void>
     // 削除コマンド
     if (text === '!delete' || text === 'delete' || text.startsWith('!delete ')) {
       const arg = text.replace(/^!?delete\s*/, '').trim();
-      const result = await deleteMessage(client, channelId, sessionKey, arg);
+      const result = await deleteMessage(client, channelId, arg);
       await say({
         text: result,
         ...(threadTs && { thread_ts: threadTs }),
       });
       return;
-    }
-
-    // !slack コマンドの処理（feedback: false → 直接返答、feedback: true → AI処理に流す）
-    if (text.startsWith('!slack ')) {
-      const result = await handleSlackCommand(text, client, channelId, sessionKey, threadTs);
-      if (result.handled) {
-        if (result.feedback && result.response) {
-          // feedback結果はエージェントのコンテキストに注入
-          text = `ユーザーが「${text}」を実行しました。以下がその結果です。この情報を踏まえてユーザーに返答してください。\n\n${result.response}`;
-          // processMessageに流す（下に続く）
-        } else {
-          if (result.response) {
-            await say({
-              text: result.response,
-              ...(threadTs && { thread_ts: threadTs }),
-            });
-          }
-          return;
-        }
-      }
     }
 
     // 👀 リアクション追加
@@ -701,20 +469,55 @@ export async function startSlackBot(options: SlackChannelOptions): Promise<void>
         console.error('[slack] Failed to add reaction:', err.message || err);
       });
 
-    await processMessage(
-      channelId,
-      threadTs,
-      sessionKey,
-      text,
-      event.ts,
-      client,
-      agentRunner,
-      config
-    );
+    await processMessage(channelId, threadTs, text, event.ts, client, agentRunner, config);
   });
 
   // DMの処理 + autoReplyChannels
   app.event('message', async ({ event, say, client }) => {
+    // ── Slack message_changed / message_deleted を transcript jsonl に反映 ──
+    // bot 自身の chat.update 由来は subtype='message_changed' でも飛ばない
+    // (Slack API 仕様)。ここに来るのはユーザが自分の投稿を編集 / 削除した時。
+    const subtype = (event as { subtype?: string }).subtype;
+    if (subtype === 'message_changed') {
+      try {
+        const channelId = (event as { channel: string }).channel;
+        const inner = (event as { message?: { ts?: string; text?: string; user?: string } })
+          .message;
+        if (!inner?.ts || !channelId) return;
+        const appSessionId = getActiveSessionId(channelId);
+        if (!appSessionId) return;
+        const workdir = config.agent.config.workdir || process.cwd();
+        const entry = findEntryByPlatformMessageId(workdir, appSessionId, inner.ts);
+        if (!entry) return;
+        updateTranscriptContent(workdir, appSessionId, entry.id, inner.text ?? '');
+        console.log(
+          `[slack] Synced edit (${inner.ts}) → transcript ${entry.id} in session ${appSessionId}`
+        );
+      } catch (err) {
+        console.warn('[slack] Failed to sync edit:', err);
+      }
+      return;
+    }
+    if (subtype === 'message_deleted') {
+      try {
+        const channelId = (event as { channel: string }).channel;
+        const deletedTs = (event as { deleted_ts?: string }).deleted_ts;
+        if (!deletedTs || !channelId) return;
+        const appSessionId = getActiveSessionId(channelId);
+        if (!appSessionId) return;
+        const workdir = config.agent.config.workdir || process.cwd();
+        const entry = findEntryByPlatformMessageId(workdir, appSessionId, deletedTs);
+        if (!entry) return;
+        deleteTranscriptMessage(workdir, appSessionId, entry.id);
+        console.log(
+          `[slack] Synced delete (${deletedTs}) → transcript ${entry.id} in session ${appSessionId}`
+        );
+      } catch (err) {
+        console.warn('[slack] Failed to sync delete:', err);
+      }
+      return;
+    }
+
     // botのメッセージは無視
     if ('bot_id' in event || !('user' in event)) return;
 
@@ -732,25 +535,28 @@ export async function startSlackBot(options: SlackChannelOptions): Promise<void>
       `[slack] Message event: channel=${messageEvent.channel}, type=${messageEvent.channel_type}, autoReplyChannels=${config.slack.autoReplyChannels?.join(',')}`
     );
 
-    // DM または autoReplyChannels のみ処理
+    // DM, autoReplyChannels, またはスレッド内返信を処理
     const isDM = messageEvent.channel_type === 'im';
     const isAutoReplyChannel = config.slack.autoReplyChannels?.includes(messageEvent.channel);
-    if (!isDM && !isAutoReplyChannel) {
-      console.log(`[slack] Skipping: isDM=${isDM}, isAutoReplyChannel=${isAutoReplyChannel}`);
+    const isThreadReply = !!messageEvent.thread_ts;
+    if (!isDM && !isAutoReplyChannel && !isThreadReply) {
+      console.log(
+        `[slack] Skipping: isDM=${isDM}, isAutoReplyChannel=${isAutoReplyChannel}, isThread=${isThreadReply}`
+      );
       return;
     }
 
     // autoReplyChannels でメンション付きメッセージは app_mention で処理済みなのでスキップ
     const textRaw = messageEvent.text || '';
-    if (isAutoReplyChannel && /<@[A-Z0-9]+>/i.test(textRaw)) {
+    if (isAutoReplyChannel && !isThreadReply && /<@[A-Z0-9]+>/i.test(textRaw)) {
       console.log(`[slack] Skipping mention in autoReplyChannel (handled by app_mention)`);
       return;
     }
 
-    // 許可リストチェック（空の場合は全ユーザー許可）
+    // 許可リストチェック
     if (
-      config.slack.allowedUsers?.length &&
-      !config.slack.allowedUsers.includes(messageEvent.user)
+      !config.slack.allowedUsers?.includes('*') &&
+      !config.slack.allowedUsers?.includes(messageEvent.user)
     ) {
       console.log(`[slack] Unauthorized user: ${messageEvent.user}`);
       return;
@@ -779,13 +585,11 @@ export async function startSlackBot(options: SlackChannelOptions): Promise<void>
     text = buildPromptWithAttachments(text || '添付ファイルを確認してください', dmAttachmentPaths);
 
     const channelId = messageEvent.channel;
-    const existingThreadTs = messageEvent.thread_ts;
-    const threadTs = config.slack.replyInThread ? existingThreadTs || messageEvent.ts : undefined;
-    const sessionKey = computeSessionKey(channelId, existingThreadTs);
+    const threadTs = config.slack.replyInThread ? messageEvent.ts : undefined;
 
     // セッションクリアコマンド
-    if (['!new', 'new', '/new', '!clear', 'clear', '/clear'].includes(text)) {
-      sessions.delete(sessionKey);
+    if (['!new', 'new', '/new'].includes(text)) {
+      sessions.delete(channelId);
       await say({
         text: '🆕 新しいセッションを開始しました',
         ...(threadTs && { thread_ts: threadTs }),
@@ -795,7 +599,7 @@ export async function startSlackBot(options: SlackChannelOptions): Promise<void>
 
     // 停止コマンド
     if (['!stop', 'stop', '/stop'].includes(text)) {
-      const stopped = processManager.stop(sessionKey) || agentRunner.cancel?.(sessionKey) || false;
+      const stopped = processManager.stop(channelId) || agentRunner.cancel?.(channelId) || false;
       await say({
         text: stopped ? '🛑 タスクを停止しました' : '実行中のタスクはありません',
         ...(threadTs && { thread_ts: threadTs }),
@@ -806,30 +610,12 @@ export async function startSlackBot(options: SlackChannelOptions): Promise<void>
     // 削除コマンド
     if (text === '!delete' || text === 'delete' || text.startsWith('!delete ')) {
       const arg = text.replace(/^!?delete\s*/, '').trim();
-      const result = await deleteMessage(client, channelId, sessionKey, arg);
+      const result = await deleteMessage(client, channelId, arg);
       await say({
         text: result,
         ...(threadTs && { thread_ts: threadTs }),
       });
       return;
-    }
-
-    // !slack コマンドの処理（feedback: false → 直接返答、feedback: true → AI処理に流す）
-    if (text.startsWith('!slack ')) {
-      const result = await handleSlackCommand(text, client, channelId, sessionKey, threadTs);
-      if (result.handled) {
-        if (result.feedback && result.response) {
-          text = `ユーザーが「${text}」を実行しました。以下がその結果です。この情報を踏まえてユーザーに返答してください。\n\n${result.response}`;
-        } else {
-          if (result.response) {
-            await say({
-              text: result.response,
-              ...(threadTs && { thread_ts: threadTs }),
-            });
-          }
-          return;
-        }
-      }
     }
 
     // 👀 リアクション追加
@@ -843,33 +629,22 @@ export async function startSlackBot(options: SlackChannelOptions): Promise<void>
         console.error('[slack] Failed to add reaction:', err.message || err);
       });
 
-    await processMessage(
-      channelId,
-      threadTs,
-      sessionKey,
-      text,
-      messageEvent.ts,
-      client,
-      agentRunner,
-      config
-    );
+    await processMessage(channelId, threadTs, text, messageEvent.ts, client, agentRunner, config);
   });
 
   // /new コマンド
   app.command('/new', async ({ command, ack, respond }) => {
     await ack();
 
-    if (config.slack.allowedUsers?.length && !config.slack.allowedUsers.includes(command.user_id)) {
+    if (
+      !config.slack.allowedUsers?.includes('*') &&
+      !config.slack.allowedUsers?.includes(command.user_id)
+    ) {
       await respond({ text: '許可されていないユーザーです', response_type: 'ephemeral' });
       return;
     }
 
-    const channelId = command.channel_id;
-    for (const key of [...sessions.keys()]) {
-      if (key === channelId || key.startsWith(`${channelId}:`)) {
-        sessions.delete(key);
-      }
-    }
+    sessions.delete(command.channel_id);
     await respond({ text: '🆕 新しいセッションを開始しました' });
   });
 
@@ -877,7 +652,10 @@ export async function startSlackBot(options: SlackChannelOptions): Promise<void>
   app.command('/skills', async ({ command, ack, respond }) => {
     await ack();
 
-    if (config.slack.allowedUsers?.length && !config.slack.allowedUsers.includes(command.user_id)) {
+    if (
+      !config.slack.allowedUsers?.includes('*') &&
+      !config.slack.allowedUsers?.includes(command.user_id)
+    ) {
       await respond({ text: '許可されていないユーザーです', response_type: 'ephemeral' });
       return;
     }
@@ -892,17 +670,15 @@ export async function startSlackBot(options: SlackChannelOptions): Promise<void>
   app.command('/delete', async ({ command, ack, respond, client }) => {
     await ack();
 
-    if (config.slack.allowedUsers?.length && !config.slack.allowedUsers.includes(command.user_id)) {
+    if (
+      !config.slack.allowedUsers?.includes('*') &&
+      !config.slack.allowedUsers?.includes(command.user_id)
+    ) {
       await respond({ text: '許可されていないユーザーです', response_type: 'ephemeral' });
       return;
     }
 
-    const result = await deleteMessage(
-      client,
-      command.channel_id,
-      command.channel_id,
-      command.text.trim()
-    );
+    const result = await deleteMessage(client, command.channel_id, command.text.trim());
     await respond({ text: result, response_type: 'ephemeral' });
   });
 
@@ -910,7 +686,10 @@ export async function startSlackBot(options: SlackChannelOptions): Promise<void>
   app.command('/skill', async ({ command, ack, respond }) => {
     await ack();
 
-    if (config.slack.allowedUsers?.length && !config.slack.allowedUsers.includes(command.user_id)) {
+    if (
+      !config.slack.allowedUsers?.includes('*') &&
+      !config.slack.allowedUsers?.includes(command.user_id)
+    ) {
       await respond({ text: '許可されていないユーザーです', response_type: 'ephemeral' });
       return;
     }
@@ -948,7 +727,10 @@ export async function startSlackBot(options: SlackChannelOptions): Promise<void>
   app.command('/settings', async ({ command, ack, respond }) => {
     await ack();
 
-    if (config.slack.allowedUsers?.length && !config.slack.allowedUsers.includes(command.user_id)) {
+    if (
+      !config.slack.allowedUsers?.includes('*') &&
+      !config.slack.allowedUsers?.includes(command.user_id)
+    ) {
       await respond({ text: '許可されていないユーザーです', response_type: 'ephemeral' });
       return;
     }
@@ -961,7 +743,10 @@ export async function startSlackBot(options: SlackChannelOptions): Promise<void>
   app.command('/restart', async ({ command, ack, respond }) => {
     await ack();
 
-    if (config.slack.allowedUsers?.length && !config.slack.allowedUsers.includes(command.user_id)) {
+    if (
+      !config.slack.allowedUsers?.includes('*') &&
+      !config.slack.allowedUsers?.includes(command.user_id)
+    ) {
       await respond({ text: '許可されていないユーザーです', response_type: 'ephemeral' });
       return;
     }
@@ -972,14 +757,83 @@ export async function startSlackBot(options: SlackChannelOptions): Promise<void>
       return;
     }
     await respond({ text: '🔄 再起動します...' });
-    setTimeout(() => {
-      agentRunner.shutdown?.();
-      process.exit(0);
-    }, 1000);
+    setTimeout(() => process.exit(0), 1000);
   });
 
   await app.start();
   console.log('[slack] ⚡️ Slack bot is running!');
+
+  // runner の timeout-* イベントを Slack メッセージ更新に紐付け
+  const getSlackTimeoutInfo = (
+    channelId: string
+  ): { remainingMs: number; canExtend: boolean; extendEnabled: boolean } | undefined => {
+    return getSlackTimeoutInfoFor(agentRunner, channelId);
+  };
+
+  const refreshSlackProcessingBlocks = async (channelId: string): Promise<void> => {
+    const entry = slackProcessingMessages.get(channelId);
+    if (!entry) return;
+    const info = getSlackTimeoutInfo(channelId);
+    if (!info) return;
+    try {
+      await app.client.chat.update({
+        channel: channelId,
+        ts: entry.messageTs,
+        text: entry.currentText,
+        blocks: [
+          {
+            type: 'section' as const,
+            text: { type: 'mrkdwn' as const, text: entry.currentText },
+          },
+          ...createSlackProcessingBlocks(info),
+        ],
+      });
+    } catch (e: unknown) {
+      console.warn(
+        '[slack] Failed to refresh processing blocks:',
+        e instanceof Error ? e.message : String(e)
+      );
+    }
+  };
+
+  const runnerEmitter = agentRunner as unknown as {
+    on?: (e: string, l: (p: unknown) => void) => void;
+  };
+  if (typeof runnerEmitter.on === 'function') {
+    runnerEmitter.on('timeout-started', (payload: unknown) => {
+      const p = payload as { channelId?: string };
+      if (!p.channelId) return;
+      const entry = slackProcessingMessages.get(p.channelId);
+      if (!entry) return; // Slack 経由でなければ無視
+      void refreshSlackProcessingBlocks(p.channelId);
+      // 10 秒ごとに残り時間を chat.update。
+      // Slack API レート (Tier 3 ≈ 50/min) を考慮、複数チャンネル並列起動時にも
+      // 余裕を持たせるため。thinking/stream interval も毎秒 update するが
+      // そちらは getSlackTimeoutInfoFor 経由で最新の timeout 情報を載せている。
+      if (entry.intervalId) clearInterval(entry.intervalId);
+      entry.intervalId = setInterval(() => {
+        const info = getSlackTimeoutInfo(p.channelId!);
+        if (!info) {
+          if (entry.intervalId) clearInterval(entry.intervalId);
+          return;
+        }
+        void refreshSlackProcessingBlocks(p.channelId!);
+      }, 10_000);
+    });
+    runnerEmitter.on('timeout-extended', (payload: unknown) => {
+      const p = payload as { channelId?: string };
+      if (!p.channelId) return;
+      void refreshSlackProcessingBlocks(p.channelId);
+    });
+    runnerEmitter.on('timeout-cleared', (payload: unknown) => {
+      const p = payload as { channelId?: string };
+      if (!p.channelId) return;
+      const entry = slackProcessingMessages.get(p.channelId);
+      if (!entry) return;
+      if (entry.intervalId) clearInterval(entry.intervalId);
+      slackProcessingMessages.delete(p.channelId);
+    });
+  }
 
   // スケジューラにSlack送信関数を登録
   if (options.scheduler) {
@@ -995,7 +849,6 @@ export async function startSlackBot(options: SlackChannelOptions): Promise<void>
 async function processMessage(
   channelId: string,
   threadTs: string | undefined,
-  sessionKey: string,
   text: string,
   originalTs: string,
   client: WebClient,
@@ -1010,145 +863,210 @@ async function processMessage(
     prompt = prompt.replace(/^!skip\s*/, '').trim();
   }
 
-  try {
-    console.log(`[slack] Processing message in channel ${channelId} (session: ${sessionKey})`);
+  // プラットフォーム情報をプロンプトに注入
+  prompt = `[プラットフォーム: Slack]\n[チャンネル: ${channelId}]\n${prompt}`;
 
-    const sessionId = sessions.get(sessionKey);
+  // xangi-events 用 ID とラベル（fire-and-forget）
+  const threadId = threadIdFor('slack', channelId);
+  const turnId = turnIdFor('slack', originalTs);
+  // チャンネル名は conversations.info で取得 (失敗時は undefined)
+  let threadLabel: string | undefined;
+  try {
+    const info = await client.conversations.info({ channel: channelId });
+    if (info.channel) {
+      const ch = info.channel as { name?: string; is_im?: boolean };
+      threadLabel = ch.is_im ? 'Slack DM' : ch.name ? `#${ch.name}` : undefined;
+    }
+  } catch {
+    // 取得失敗時はラベルなしで続行
+  }
+  const eventCtx = {
+    threadId,
+    turnId,
+    threadLabel,
+    platform: 'slack' as const,
+    userText: text,
+  };
+
+  let messageTs = '';
+  // プロセス終了時に実行中表示を「中断」表示で確定させる finalizer の登録解除関数 (issue #293)
+  let unregisterStreamFinalizer: (() => void) | undefined;
+  // appSessionId は xangi 内部 (sessions.json) のセッション ID。
+  // transcript-logger / 編集・削除同期で必要。
+  const appSessionId = ensureSession(channelId, { platform: 'slack' });
+  const tWorkdir = config.agent.config.workdir || process.cwd();
+  try {
+    console.log(`[slack] Processing message in channel ${channelId}`);
+
+    const sessionId = sessions.get(channelId);
     const useStreaming = config.slack.streaming ?? true;
     const showThinking = config.slack.showThinking ?? true;
 
-    // 最初のメッセージを送信
-    const initialResponse = await client.chat.postMessage({
-      channel: channelId,
-      text: 'メッセージを受け付けました。処理中です...',
-      ...(threadTs && { thread_ts: threadTs }),
+    const showButtons = config.slack.showThinking ?? true;
+
+    // ストリーミング表示のプラットフォーム非依存コア (stream-session.ts)。
+    // Slack 固有の描画 (chat.update / blocks / バイト制限での切り詰め) はこの render に集約する
+    const session = new StreamSession({
+      render: async (view) => {
+        if (!messageTs) return;
+        const text =
+          view.phase === 'thinking'
+            ? view.statusLine
+            : sliceByBytes(view.text, SLACK_MAX_TEXT_BYTES - 10) + ' ▌';
+        // 1 秒ごとの chat.update でタイムアウト UI を消さないよう、
+        // 最新の timeout 状態を渡して blocks を再生成する
+        const timeoutInfo = getSlackTimeoutInfoFor(agentRunner, channelId);
+        await client.chat
+          .update({
+            channel: channelId,
+            ts: messageTs,
+            text,
+            ...(showButtons && {
+              blocks: [
+                { type: 'section' as const, text: { type: 'mrkdwn' as const, text } },
+                ...createSlackProcessingBlocks(timeoutInfo),
+              ],
+            }),
+          })
+          .catch((err) => {
+            console.error('[slack] Failed to update message:', err?.message);
+          });
+      },
     });
 
-    const messageTs = initialResponse.ts;
+    // 最初のメッセージを送信（Stopボタン付き）
+    const initialText = session.view().statusLine;
+    const initialResponse = await client.chat.postMessage({
+      channel: channelId,
+      text: initialText,
+      ...(threadTs && { thread_ts: threadTs }),
+      ...(showButtons && {
+        blocks: [
+          { type: 'section' as const, text: { type: 'mrkdwn' as const, text: initialText } },
+          ...createSlackProcessingBlocks(),
+        ],
+      }),
+    });
+
+    messageTs = initialResponse.ts ?? '';
     if (!messageTs) {
       throw new Error('Failed to get message timestamp');
     }
 
     // 最後のBotメッセージを保存
-    lastBotMessages.set(sessionKey, messageTs);
+    lastBotMessages.set(channelId, messageTs);
+
+    // タイムアウト UI の自動更新対象として登録 (runner.timeout-* で update される)
+    if (showButtons) {
+      slackProcessingMessages.set(channelId, {
+        messageTs,
+        threadTs,
+        currentText: initialText,
+        startedAt: Date.now(),
+      });
+    }
+
+    // プロセス再起動 (SIGTERM) で turn が中断されたとき、ストリーミング表示
+    // (スピナー / 本文 + ▌) を放置せず「中断」表示で確定させる (issue #293)
+    unregisterStreamFinalizer = registerStreamFinalizer(async () => {
+      session.finish();
+      if (!messageTs) return;
+      const note = '⏸ プロセス再起動により中断されました';
+      const lastText = session.lastText;
+      const text = lastText ? `${lastText.trimEnd()}\n\n${note}` : note;
+      await client.chat
+        .update({ channel: channelId, ts: messageTs, text, blocks: [] })
+        .catch(() => {});
+    });
 
     let result: string;
     let newSessionId: string;
+    let structuredAttachments: string[] | undefined;
 
     if (useStreaming && showThinking) {
       // ストリーミング + 思考表示モード
-      let lastUpdateTime = 0;
-      let pendingUpdate = false;
-
-      const streamResult = await agentRunner.runStream(
-        prompt,
-        {
-          onText: (_chunk, fullText) => {
-            const now = Date.now();
-            if (now - lastUpdateTime >= STREAM_UPDATE_INTERVAL_MS && !pendingUpdate) {
-              pendingUpdate = true;
-              lastUpdateTime = now;
-              const streamText = sliceByBytes(fullText, SLACK_MAX_TEXT_BYTES - 10) + ' ▌';
-              const streamBytes = new TextEncoder().encode(streamText).length;
-              console.log(
-                `[slack] stream update: chars=${streamText.length}, bytes=${streamBytes}`
-              );
-              client.chat
-                .update({
-                  channel: channelId,
-                  ts: messageTs,
-                  text: streamText,
-                })
-                .catch((err) => {
-                  console.error(
-                    `[slack] Failed to update message (bytes=${streamBytes}):`,
-                    err.message
-                  );
-                })
-                .finally(() => {
-                  pendingUpdate = false;
-                });
-            }
-          },
-        },
-        { skipPermissions, sessionId, channelId: sessionKey }
-      );
+      session.start();
+      let streamResult: RunResult;
+      try {
+        streamResult = await runWithBubbleEvents(
+          agentRunner,
+          prompt,
+          eventCtx,
+          session.callbacks(),
+          { skipPermissions, sessionId, channelId, appSessionId }
+        );
+      } finally {
+        session.finish();
+      }
       result = streamResult.result;
       newSessionId = streamResult.sessionId;
+      structuredAttachments = streamResult.attachments;
     } else {
       // 非ストリーミング or 思考非表示モード
-      // 考え中アニメーション
-      let dotCount = 1;
-      const thinkingInterval = setInterval(() => {
-        dotCount = (dotCount % 3) + 1;
-        const dots = '.'.repeat(dotCount);
-        client.chat
-          .update({
-            channel: channelId,
-            ts: messageTs,
-            text: `処理中です${dots}`,
-          })
-          .catch(() => {});
-      }, 1000);
-
+      // useStreaming=false の意図（本文の逐次表示をしない）を保つため
+      // callbacks は渡さず、思考中アニメーションだけ更新する
+      session.start();
       try {
-        const runResult = await agentRunner.run(prompt, {
-          skipPermissions,
-          sessionId,
-          channelId: sessionKey,
-        });
+        const runResult = await runWithBubbleEvents(
+          agentRunner,
+          prompt,
+          eventCtx,
+          {},
+          { skipPermissions, sessionId, channelId, appSessionId }
+        );
         result = runResult.result;
         newSessionId = runResult.sessionId;
+        structuredAttachments = runResult.attachments;
       } finally {
-        clearInterval(thinkingInterval);
+        session.finish();
       }
     }
 
-    sessions.set(sessionKey, newSessionId);
+    sessions.set(channelId, newSessionId);
+    // transcript の最後の user / assistant エントリに Slack の messageTs を
+    // 紐付ける (PR ③、Discord と同じ post-hoc attach 戦略)。
+    try {
+      attachPlatformMessageIdToLast(tWorkdir, appSessionId, 'user', originalTs);
+      if (messageTs) {
+        attachPlatformMessageIdToLast(tWorkdir, appSessionId, 'assistant', messageTs);
+      }
+    } catch (err) {
+      console.warn('[slack] Failed to attach platform message ids:', err);
+    }
     console.log(`[slack] Final result length: ${result.length}`);
 
-    // AI応答から !slack コマンドを検知して実行
-    const feedbackResults = await handleSlackCommandsInResponse(
-      result,
-      client,
-      channelId,
-      sessionKey,
-      threadTs
-    );
-
-    // フィードバック結果があればエージェントに再注入
-    if (feedbackResults.length > 0) {
-      const feedbackPrompt = `あなたが実行したコマンドの結果が返ってきました。この情報を踏まえて、元の会話の文脈に沿ってユーザーに返答してください。\n\n${feedbackResults.join('\n\n')}`;
-      console.log(`[slack] Re-injecting ${feedbackResults.length} feedback result(s) to agent`);
-
-      const feedbackSessionId = sessions.get(sessionKey);
-      const feedbackRunResult = await agentRunner.run(feedbackPrompt, {
-        skipPermissions,
-        sessionId: feedbackSessionId,
-        channelId: sessionKey,
-      });
-      result = feedbackRunResult.result;
-      sessions.set(sessionKey, feedbackRunResult.sessionId);
-
-      // 再注入後の応答にもコマンドがあれば処理（再帰は1回のみ）
-      await handleSlackCommandsInResponse(result, client, channelId, sessionKey, threadTs);
-    }
-
-    // ファイルパスを抽出して添付送信
-    const filePaths = extractFilePaths(result);
-    let displayText = filePaths.length > 0 ? stripFilePaths(result) : result;
-
-    // SYSTEM_COMMAND: 行と !slack コマンド行を表示テキストから除去
-    displayText = displayText
-      .replace(/^SYSTEM_COMMAND:.+$/gm, '')
-      .replace(/^!slack\s+.+$/gm, '')
-      .trim();
-
-    // SYSTEM_COMMAND: を検知して実行
-    handleSystemCommands(result, agentRunner);
+    // ファイルパスを抽出して添付送信（テキスト由来 + 構造化 attachments を合算・重複排除）
+    const { filePaths, displayText } = buildAttachmentResult(result, structuredAttachments);
 
     // 最終結果を更新（長い場合は分割送信）
     await sendSlackResult(client, channelId, messageTs, threadTs, displayText || '✅');
+
+    // 完了後: StopボタンをNewボタンに切り替え
+    // ただしタイムアウト UI ([+5m][⏱ MM:SS]) が表示された直後だと一瞬で
+    // 上書きされて視認できない。最低 2.5 秒は表示を残してから完了表示に切り替える。
+    if (showButtons) {
+      const entry = slackProcessingMessages.get(channelId);
+      const MIN_TIMEOUT_DISPLAY_MS = 2500;
+      if (entry?.startedAt) {
+        const elapsed = Date.now() - entry.startedAt;
+        const wait = Math.max(0, MIN_TIMEOUT_DISPLAY_MS - elapsed);
+        if (wait > 0) await new Promise((r) => setTimeout(r, wait));
+      }
+      await client.chat
+        .update({
+          channel: channelId,
+          ts: messageTs,
+          text: sliceByBytes(displayText || '✅', SLACK_MAX_TEXT_BYTES),
+          blocks: [
+            {
+              type: 'section',
+              text: { type: 'mrkdwn', text: sliceByBytes(displayText || '✅', 3000) },
+            },
+            ...createSlackCompletedBlocks(),
+          ],
+        })
+        .catch(() => {});
+    }
 
     if (filePaths.length > 0) {
       try {
@@ -1172,13 +1090,30 @@ async function processMessage(
       }
     }
   } catch (error) {
-    console.error('[slack] Error:', error);
-    await client.chat.postMessage({
-      channel: channelId,
-      text: 'エラーが発生しました',
-      ...(threadTs && { thread_ts: threadTs }),
-    });
+    const errorMsg = error instanceof Error ? error.message : String(error);
+    if (errorMsg.includes('Request cancelled by user')) {
+      console.log('[slack] Request cancelled by user');
+      if (messageTs) {
+        await client.chat
+          .update({
+            channel: channelId,
+            ts: messageTs,
+            text: '🛑 停止しました',
+            blocks: [],
+          })
+          .catch(() => {});
+      }
+    } else {
+      console.error('[slack] Error:', error);
+      await client.chat.postMessage({
+        channel: channelId,
+        text: formatAgentErrorForUser(error),
+        ...(threadTs && { thread_ts: threadTs }),
+      });
+    }
   } finally {
+    // 正常完了・エラー処理後は shutdown finalizer の対象から外す
+    unregisterStreamFinalizer?.();
     // 👀 リアクションを削除
     await client.reactions
       .remove({
