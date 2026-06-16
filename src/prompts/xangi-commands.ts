@@ -1,66 +1,50 @@
 /**
  * xangi専用コマンド — プラットフォーム別に組み立て
- *
- * コマンド内容は prompts/*.md ファイルから読み込む。
- * fork独自のプラットフォーム別分割（COMMON / DISCORD / SLACK）を維持。
  */
-import { readFileSync, existsSync } from 'fs';
-import { join, dirname } from 'path';
-import { fileURLToPath } from 'url';
+import { XANGI_COMMANDS_COMMON, XANGI_COMMANDS_TRIGGER } from './xangi-commands-common.js';
+import { XANGI_COMMANDS_CHAT_PLATFORM } from './xangi-commands-chat-platform.js';
+import { XANGI_COMMANDS_DISCORD } from './xangi-commands-discord.js';
+import { XANGI_COMMANDS_SLACK } from './xangi-commands-slack.js';
+import { XANGI_COMMANDS_WEB } from './xangi-commands-web.js';
+import { XANGI_COMMANDS_LINE } from './xangi-commands-line.js';
 
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = dirname(__filename);
-
-export type ChatPlatform = 'discord' | 'slack';
-
-/**
- * Load a prompt file from the prompts/ directory (project root)
- */
-function loadPromptFile(filename: string): string {
-  const projectRoot = join(__dirname, '..', '..');
-  const filePath = join(projectRoot, 'prompts', filename);
-
-  if (!existsSync(filePath)) {
-    console.warn(`[prompts] ${filename} not found at`, filePath);
-    return '';
-  }
-
-  try {
-    const content = readFileSync(filePath, 'utf-8');
-    console.log(`[prompts] Loaded ${filename} (${content.length} bytes)`);
-    return content;
-  } catch (err) {
-    console.error(`[prompts] Failed to load ${filename}:`, err);
-    return '';
-  }
-}
+export type ChatPlatform = 'discord' | 'slack' | 'web' | 'line';
 
 /**
  * プラットフォームに応じたXANGI_COMMANDSを構築
- * - discord: 共通 + Discord専用
- * - slack: 共通 + Slack専用
- * - undefined: 共通 + 全プラットフォーム
+ * - discord: 共通 + チャットPF共通 + Discord専用
+ * - slack: 共通 + チャットPF共通 + Slack専用
+ * - web: 共通 + Web専用
+ * - line: 共通 + LINE専用 (Markdown非対応、Discord/Slack 用 xangi-cmd は注入しない)
+ * - undefined: 共通 + チャットPF共通 + Discord/Slack の両方
+ *
+ * イベントトリガーのセクションは TRIGGER_ENABLED=true のときだけ注入する
+ * （無効な機能を案内すると CLI 失敗で混乱するため）。トリガーの投稿先は
+ * platform: discord|slack のみなので Web/LINE には注入しない。
  */
 export function buildXangiCommands(platform?: ChatPlatform): string {
-  const parts: string[] = [];
+  const parts = [XANGI_COMMANDS_COMMON];
 
-  // Always load common commands
-  const common = loadPromptFile('XANGI_COMMANDS_COMMON.md');
-  if (common) parts.push(common);
-
-  // Load platform-specific commands
-  if (platform === 'discord') {
-    const discord = loadPromptFile('XANGI_COMMANDS_DISCORD.md');
-    if (discord) parts.push(discord);
-  } else if (platform === 'slack') {
-    const slack = loadPromptFile('XANGI_COMMANDS_SLACK.md');
-    if (slack) parts.push(slack);
+  if (platform === 'web') {
+    parts.push(XANGI_COMMANDS_WEB);
+  } else if (platform === 'line') {
+    // LINE は Markdown 非対応 + ファイル送信非対応のため、Discord/Slack 用の
+    // チャット PF 共通 (MEDIA: / xangi-cmd 系) は注入しない。LINE 専用ルールだけ。
+    parts.push(XANGI_COMMANDS_LINE);
   } else {
-    // Both platforms or unknown — load all
-    const discord = loadPromptFile('XANGI_COMMANDS_DISCORD.md');
-    if (discord) parts.push(discord);
-    const slack = loadPromptFile('XANGI_COMMANDS_SLACK.md');
-    if (slack) parts.push(slack);
+    if (process.env.TRIGGER_ENABLED === 'true') {
+      parts.push(XANGI_COMMANDS_TRIGGER);
+    }
+    parts.push(XANGI_COMMANDS_CHAT_PLATFORM);
+
+    if (platform === 'discord') {
+      parts.push(XANGI_COMMANDS_DISCORD);
+    } else if (platform === 'slack') {
+      parts.push(XANGI_COMMANDS_SLACK);
+    } else {
+      parts.push(XANGI_COMMANDS_DISCORD);
+      parts.push(XANGI_COMMANDS_SLACK);
+    }
   }
 
   return parts.join('\n\n');
@@ -68,3 +52,13 @@ export function buildXangiCommands(platform?: ChatPlatform): string {
 
 // 後方互換
 export const XANGI_COMMANDS = buildXangiCommands();
+
+export {
+  XANGI_COMMANDS_COMMON,
+  XANGI_COMMANDS_TRIGGER,
+  XANGI_COMMANDS_CHAT_PLATFORM,
+  XANGI_COMMANDS_DISCORD,
+  XANGI_COMMANDS_SLACK,
+  XANGI_COMMANDS_WEB,
+  XANGI_COMMANDS_LINE,
+};

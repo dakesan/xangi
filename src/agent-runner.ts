@@ -1,18 +1,65 @@
-import type { AgentBackend, AgentConfig } from './config.js';
+import type { AgentBackend, AgentConfig, EffortLevel } from './config.js';
+import type { LocalLlmMode } from './backend-resolver.js';
+import type { ChatPlatform } from './prompts/index.js';
 import { ClaudeCodeRunner } from './claude-code.js';
 import { CodexRunner } from './codex-cli.js';
 import { GeminiRunner } from './gemini-cli.js';
+import { CursorRunner } from './cursor-cli.js';
+import { LocalLlmRunner } from './local-llm/runner.js';
 import { RunnerManager } from './runner-manager.js';
+export { prependRuntimeContext, buildRuntimeContextBlock } from './runtime-context.js';
 
 export interface RunOptions {
   skipPermissions?: boolean;
   sessionId?: string;
   channelId?: string; // プロセス管理用
+  appSessionId?: string; // xangi側セッションID（ログ用）
+  platform?: ChatPlatform; // 実行元プラットフォーム（Web/EvenとDiscordのprompt分離用）
+  defaultBackend?: AgentBackend; // 実行経路ごとの backend default（CHANNEL_OVERRIDES が優先）
+  defaultModel?: string; // 実行経路ごとの model default
+  defaultLocalLlmMode?: LocalLlmMode; // 実行経路ごとの Local LLM mode default
+  effort?: EffortLevel; // Claude Code の --effort オプション
+  /** Local LLM の動作モード override（per-channel override 由来）。Local LLM 以外では無視される */
+  localLlmMode?: LocalLlmMode;
 }
 
 export interface RunResult {
   result: string;
   sessionId: string;
+  /**
+   * 構造化された添付ファイルパス（realpath、サンドボックス検証済み）。
+   * Local LLM の attach_file ツール経由で宣言された添付。応答テキストからの
+   * MEDIA: 抽出（extractFilePaths）とは別経路で、両者は呼び出し側で合算・重複排除される。
+   */
+  attachments?: string[];
+}
+
+/** 現在処理中リクエストのタイムアウト状態 */
+export interface TimeoutState {
+  /** 現在進行中のリクエストがあるか */
+  active: boolean;
+  /** タイムアウト発火予定 (epoch ms)。active=true のときのみ意味あり */
+  timeoutAt?: number;
+  /** これ以上は延長できない上限 (epoch ms、リクエスト開始時刻 + MAX_TIMEOUT_MS) */
+  maxTimeoutAt?: number;
+  /** timeoutAt - Date.now() (UI 表示の参考用) */
+  remainingMs?: number;
+  /** 現在のタイムアウト幅 (初期 = DEFAULT_TIMEOUT_MS、延長で増える) */
+  timeoutMs?: number;
+}
+
+export interface ExtendTimeoutResult {
+  ok: boolean;
+  /** ok=true 時: 新しい timeoutAt */
+  timeoutAt?: number;
+  /** ok=true 時: 新しい remainingMs */
+  remainingMs?: number;
+  /** ok=true 時: 新しい timeoutMs (積算) */
+  timeoutMs?: number;
+  /** ok=true / ok=false (max_timeout_exceeded) どちらでも返る absolute 上限 (epoch ms) */
+  maxTimeoutAt?: number;
+  /** ok=false 時: 失敗理由 */
+  reason?: 'no_active_request' | 'max_timeout_exceeded' | 'unsupported';
 }
 
 export interface StreamCallbacks {
@@ -34,12 +81,32 @@ export interface AgentRunner {
   shutdown?(): void;
   /** 指定チャンネルのランナーを完全に破棄（/new用） */
   destroy?(channelId: string): boolean;
+  /** 指定チャンネルのランナーがプール上に存在するか */
+  hasRunner?(channelId: string): boolean;
+  /**
+   * 指定チャンネルの現在のタイムアウト状態を取得。
+   * Web UI のサイドバーに「残り時間」を表示するために使う。
+   */
+  getTimeoutState?(channelId: string): TimeoutState;
+  /**
+   * 指定チャンネルの現在のリクエストのタイムアウトを延長する。
+   * - `additionalMs` 省略時は現在の残り時間を加算 (= 残り時間を 2 倍にする)
+   * - 進行中リクエストが無いとき: { ok: false, reason: 'no_active_request' }
+   * - 上限超過: { ok: false, reason: 'max_timeout_exceeded', maxTimeoutAt }
+   * - サポート外 (TIMEOUT_EXTEND_ENABLED=false など): { ok: false, reason: 'unsupported' }
+   * - 成功: { ok: true, timeoutAt, remainingMs, timeoutMs }
+   */
+  extendTimeout?(channelId: string, additionalMs?: number): ExtendTimeoutResult;
 }
 
 /**
  * 設定に基づいてAgentRunnerを作成
  */
-export function createAgentRunner(backend: AgentBackend, config: AgentConfig): AgentRunner {
+export function createAgentRunner(
+  backend: AgentBackend,
+  config: AgentConfig,
+  options?: { platform?: import('./prompts/index.js').ChatPlatform }
+): AgentRunner {
   switch (backend) {
     case 'claude-code':
       // persistent モードなら RunnerManager を使用（複数チャンネル同時処理）
@@ -48,13 +115,18 @@ export function createAgentRunner(backend: AgentBackend, config: AgentConfig): A
         return new RunnerManager(config, {
           maxProcesses: config.maxProcesses,
           idleTimeoutMs: config.idleTimeoutMs,
+          platform: options?.platform,
         });
       }
-      return new ClaudeCodeRunner(config);
+      return new ClaudeCodeRunner({ ...config, platform: options?.platform });
     case 'codex':
-      return new CodexRunner(config);
+      return new CodexRunner({ ...config, platform: options?.platform });
     case 'gemini':
       return new GeminiRunner(config);
+    case 'cursor':
+      return new CursorRunner(config);
+    case 'local-llm':
+      return new LocalLlmRunner({ ...config, platform: options?.platform });
     default:
       throw new Error(`Unknown agent backend: ${backend}`);
   }
@@ -100,6 +172,10 @@ export function getBackendDisplayName(backend: AgentBackend): string {
       return 'Codex';
     case 'gemini':
       return 'Gemini';
+    case 'cursor':
+      return 'Cursor';
+    case 'local-llm':
+      return 'Local LLM';
     default:
       return backend;
   }

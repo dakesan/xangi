@@ -1,5 +1,13 @@
+import { EventEmitter } from 'events';
 import { PersistentRunner } from './persistent-runner.js';
-import type { AgentRunner, RunOptions, RunResult, StreamCallbacks } from './agent-runner.js';
+import type {
+  AgentRunner,
+  RunOptions,
+  RunResult,
+  StreamCallbacks,
+  TimeoutState,
+  ExtendTimeoutResult,
+} from './agent-runner.js';
 import type { AgentConfig } from './config.js';
 import {
   getChannelModelConfig,
@@ -8,6 +16,7 @@ import {
   isOpusModel,
   type ChannelModelConfig,
 } from './channel-models.js';
+import type { ChatPlatform } from './prompts/index.js';
 import { deleteSession } from './sessions.js';
 
 /**
@@ -26,12 +35,14 @@ interface PoolEntry {
  * チャンネルごとに独立した PersistentRunner を管理し、
  * LRU eviction とアイドルタイムアウトでリソースを制御する。
  */
-export class RunnerManager implements AgentRunner {
+export class RunnerManager extends EventEmitter implements AgentRunner {
   private pool = new Map<string, PoolEntry>();
   private maxProcesses: number;
   private idleTimeoutMs: number;
   private cleanupInterval: ReturnType<typeof setInterval> | null = null;
   private agentConfig: AgentConfig;
+  private platform?: ChatPlatform;
+  private effort?: string;
 
   /** デフォルトのチャンネルID（channelIdが未指定の場合に使用） */
   private static readonly DEFAULT_CHANNEL = '__default__';
@@ -43,9 +54,14 @@ export class RunnerManager implements AgentRunner {
     options?: {
       maxProcesses?: number;
       idleTimeoutMs?: number;
+      platform?: ChatPlatform;
+      effort?: string;
     }
   ) {
+    super();
     this.agentConfig = agentConfig;
+    this.platform = options?.platform;
+    this.effort = options?.effort;
     this.maxProcesses = options?.maxProcesses ?? 10;
     this.idleTimeoutMs = options?.idleTimeoutMs ?? 4 * 60 * 60 * 1000; // 4時間
 
@@ -97,11 +113,18 @@ export class RunnerManager implements AgentRunner {
     }
 
     // 新しい PersistentRunner を作成（チャンネル固有設定をマージ）
+    // model/effort は resolveChannelConfig でチャンネル別設定を解決済み（fork: channel-models）
+    // web-chat 系（'web-chat' 互換 / 'web-chat:<appSessionId>' 個別）は Web 用システムプロンプトを使用
+    const runnerPlatform =
+      channelId === 'web-chat' || channelId.startsWith('web-chat:')
+        ? ('web' as const)
+        : this.platform;
     const runner = new PersistentRunner({
       ...this.agentConfig,
       model,
       effort,
       channelId,
+      platform: runnerPlatform,
     });
 
     // セッション無効化イベント: sessions.json からも削除して永続的にリセット
@@ -113,6 +136,14 @@ export class RunnerManager implements AgentRunner {
         );
       }
     });
+
+    // タイムアウト状態の変化を上位に bubble up
+    // (web-chat から events-emitter (SSE) や UI へ伝えるため)
+    for (const evt of ['timeout-started', 'timeout-extended', 'timeout-cleared'] as const) {
+      runner.on(evt, (payload: unknown) => {
+        this.emit(evt, payload);
+      });
+    }
 
     this.pool.set(channelId, {
       runner,
@@ -169,21 +200,30 @@ export class RunnerManager implements AgentRunner {
     let oldestChannel: string | null = null;
     let oldestTime = Infinity;
 
+    // 処理中のランナーを evict すると実行中のターンが中断されるため、
+    // busy でないものから選ぶ。全部 busy なら evict せずプールを一時的に
+    // 上限超過させる (次回の cleanup / eviction で回収される)
     for (const [channelId, entry] of this.pool.entries()) {
+      if (entry.runner.isBusy()) continue;
       if (entry.lastUsed < oldestTime) {
         oldestTime = entry.lastUsed;
         oldestChannel = channelId;
       }
     }
 
-    if (oldestChannel) {
-      const entry = this.pool.get(oldestChannel)!;
-      console.log(
-        `[runner-manager] Evicting LRU runner for channel ${oldestChannel} (idle ${Math.round((Date.now() - entry.lastUsed) / 1000)}s)`
+    if (!oldestChannel) {
+      console.warn(
+        `[runner-manager] All ${this.pool.size} runners are busy; skipping LRU eviction (pool may temporarily exceed ${this.maxProcesses})`
       );
-      entry.runner.shutdown();
-      this.pool.delete(oldestChannel);
+      return;
     }
+
+    const entry = this.pool.get(oldestChannel)!;
+    console.log(
+      `[runner-manager] Evicting LRU runner for channel ${oldestChannel} (idle ${Math.round((Date.now() - entry.lastUsed) / 1000)}s)`
+    );
+    entry.runner.shutdown();
+    this.pool.delete(oldestChannel);
   }
 
   /**
@@ -199,6 +239,13 @@ export class RunnerManager implements AgentRunner {
         continue;
       }
       if (now - entry.lastUsed > this.idleTimeoutMs) {
+        // lastUsed はリクエスト開始時刻のため、idleTimeoutMs を超える長時間
+        // ターンの最中でも「アイドル」に見える。実行中のランナーを shutdown
+        // するとターンが中断されるので、busy なら lastUsed を更新して見送る
+        if (entry.runner.isBusy()) {
+          entry.lastUsed = now;
+          continue;
+        }
         toRemove.push(channelId);
       }
     }
@@ -272,6 +319,13 @@ export class RunnerManager implements AgentRunner {
   }
 
   /**
+   * 指定チャンネルのランナーがプール上に存在するか
+   */
+  hasRunner(channelId: string): boolean {
+    return this.pool.has(channelId);
+  }
+
+  /**
    * 指定チャンネルのランナーを完全に破棄（/new用）
    */
   destroy(channelId: string): boolean {
@@ -285,6 +339,30 @@ export class RunnerManager implements AgentRunner {
       return true;
     }
     return false;
+  }
+
+  /**
+   * 指定チャンネルの現在のタイムアウト状態を取得 (UI 表示用)。
+   * ランナー未起動 / 進行中リクエスト無しの場合は active=false。
+   */
+  getTimeoutState(channelId: string): TimeoutState {
+    const entry = this.pool.get(channelId);
+    if (!entry) {
+      return { active: false };
+    }
+    return entry.runner.getTimeoutState(channelId);
+  }
+
+  /**
+   * 指定チャンネルの現在のリクエストのタイムアウトを延長する。
+   * ランナー未起動 / 進行中リクエスト無しの場合は 'no_active_request'。
+   */
+  extendTimeout(channelId: string, additionalMs: number): ExtendTimeoutResult {
+    const entry = this.pool.get(channelId);
+    if (!entry) {
+      return { ok: false, reason: 'no_active_request' };
+    }
+    return entry.runner.extendTimeout(channelId, additionalMs);
   }
 
   /**

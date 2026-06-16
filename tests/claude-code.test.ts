@@ -50,7 +50,11 @@ describe('ClaudeCodeRunner args', () => {
   /**
    * spawn に渡された引数を取得するヘルパー
    */
-  async function getSpawnArgs(runner: ClaudeCodeRunner, prompt: string, options?: { sessionId?: string; skipPermissions?: boolean }) {
+  async function getSpawnArgs(
+    runner: ClaudeCodeRunner,
+    prompt: string,
+    options?: { sessionId?: string; skipPermissions?: boolean }
+  ) {
     const { spawn, getMockProcess } = await import('child_process');
 
     const runPromise = runner.run(prompt, options);
@@ -65,15 +69,18 @@ describe('ClaudeCodeRunner args', () => {
 
     // プロセスを終了させてクリーンアップ
     const mockProcess = (getMockProcess as () => any)();
-    mockProcess.stdout.emit('data', JSON.stringify({
-      type: 'result',
-      subtype: 'success',
-      is_error: false,
-      result: 'ok',
-      session_id: 'test-session',
-      total_cost_usd: 0,
-      duration_ms: 100,
-    }));
+    mockProcess.stdout.emit(
+      'data',
+      JSON.stringify({
+        type: 'result',
+        subtype: 'success',
+        is_error: false,
+        result: 'ok',
+        session_id: 'test-session',
+        total_cost_usd: 0,
+        duration_ms: 100,
+      })
+    );
     mockProcess.emit('close', 0);
 
     await runPromise.catch(() => {});
@@ -130,12 +137,14 @@ describe('ClaudeCodeRunner args', () => {
     expect(args).toContain('--append-system-prompt');
   });
 
-  it('should place prompt as the last argument', async () => {
+  it('should place prompt as the last argument (with runtime context prepended)', async () => {
     const runner = new ClaudeCodeRunner({});
     const { args } = await getSpawnArgs(runner, 'test prompt');
 
     const lastArg = args[args.length - 1];
-    expect(lastArg).toBe('test prompt');
+    // runtime context が先頭に付き、ユーザープロンプト本文が末尾に来る
+    expect(lastArg.endsWith('test prompt')).toBe(true);
+    expect(lastArg).toMatch(/^\[runtime\] /);
   });
 
   it('should use workdir as cwd in spawn options', async () => {
@@ -146,7 +155,10 @@ describe('ClaudeCodeRunner args', () => {
   });
 
   it('should have correct arg order with all options', async () => {
-    const runner = new ClaudeCodeRunner({ model: 'claude-sonnet-4-5-20250929', skipPermissions: true });
+    const runner = new ClaudeCodeRunner({
+      model: 'claude-sonnet-4-5-20250929',
+      skipPermissions: true,
+    });
     const { args } = await getSpawnArgs(runner, 'do stuff', { sessionId: 'sess-456' });
 
     // -p と --output-format json は最初
@@ -154,8 +166,10 @@ describe('ClaudeCodeRunner args', () => {
     expect(args[1]).toBe('--output-format');
     expect(args[2]).toBe('json');
 
-    // prompt は最後
-    expect(args[args.length - 1]).toBe('do stuff');
+    // prompt は最後（runtime context が先頭に付くため、本文は末尾に来る）
+    const lastArg = args[args.length - 1];
+    expect(lastArg.endsWith('do stuff')).toBe(true);
+    expect(lastArg).toMatch(/^\[runtime\] /);
 
     // 各オプションが含まれている
     expect(args).toContain('--dangerously-skip-permissions');

@@ -25,8 +25,14 @@ logs/
 # Workspace
 workspace/*
 !workspace/.gitkeep
+ai-assistant-workspace/
 .xangi/
 
 # Instance-specific runtime files
 settings.json
 AGENTS.md
+
+models/
+
+# Local dev overrides (Compose 標準, per-developer)
+docker-compose.override.yml

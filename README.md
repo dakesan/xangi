@@ -1,24 +1,42 @@
+**日本語** | [English](README.en.md)
+
 # xangi
 
 > **A**I **N**EON **G**ENESIS **I**NTELLIGENCE
 
-Claude Code / Codex / Gemini CLI をバックエンドに、Discord から利用できる AI アシスタント。
+Claude Code / Codex / Cursor CLI / Local LLM（Gemini CLI は legacy/API-key 用）をバックエンドに、Discord / Slack / ブラウザ / LINE から利用できる AI アシスタント。Discord 推奨、ブラウザ単独でも動作可。
 
 ## Features
 
-- 🤖 マルチバックエンド対応（Claude Code / Codex / Gemini CLI）
-- 💬 Discord 対応
-- 👤 シングルユーザー設計
-- 🐳 Docker対応（コンテナ隔離環境）
-- 📚 スキルシステム（スラッシュコマンド対応）
-- 🐙 GitHub CLI（gh）対応
-- ⏰ スケジューラー機能（cron / 単発 / 起動時タスク）
-- 🚀 常駐プロセスモードで高速応答
-- 💾 セッション永続化（再起動後も会話継続）
+- Discord / Slack / Web Chat UI / LINE 対応
+- Claude Code / Codex / Cursor CLI / Local LLM 対応
+- `/backend` でチャンネルごとに backend / model / effort を切り替え
+- スキル、スケジューラー、イベントトリガー
+- Docker、pm2、自動再起動対応
+- セッション永続化、タイムアウト延長、ワークスペース hooks
 
 ## アーキテクチャ
 
-![Architecture](docs/images/architecture.png)
+```mermaid
+flowchart LR
+    User([ユーザー]) <-->|メッセージ| chat[UI<br/>Discord / Slack<br/>ブラウザ / LINE]
+    chat <-->|プロンプト| xangi[xangi]
+    xangi <-->|実行| LLM{{LLMバックエンド<br/>Claude Code / Codex<br/>Cursor CLI / Local LLM<br/>Gemini CLI legacy}}
+    LLM <-->|ファイル操作| WS[(Workspace<br/>AGENTS.md / skills<br/>ローカル資料)]
+    LLM <--> Web[Web検索]
+    LLM <--> Service[Webサービス]
+    xangi -->|定期実行| Scheduler
+    Scheduler -->|プロンプト| LLM
+
+    classDef user fill:#fef3c7,stroke:#d97706,color:#111;
+    classDef core fill:#dbeafe,stroke:#1e40af,color:#111;
+    classDef ws fill:#fef9c3,stroke:#a16207,color:#111;
+    classDef ext fill:#f3f4f6,stroke:#6b7280,color:#111;
+    class User user;
+    class chat,xangi,LLM,Scheduler core;
+    class WS ws;
+    class Web,Service ext;
+```
 
 ## Quick Start
 
@@ -33,13 +51,13 @@ cp .env.example .env
 # Discord Bot Token（必須）
 DISCORD_TOKEN=your_discord_bot_token
 
-# 許可ユーザーID（必須）
+# 許可ユーザーID（必須、カンマ区切りで複数可、"*"で全員許可）
 DISCORD_ALLOWED_USER=123456789012345678
 ```
 
 > 💡 作業ディレクトリはデフォルトで `./workspace` を使用。変更する場合は `WORKSPACE_PATH` を設定。
 
-> 💡 Discord Bot の作成方法・IDの調べ方は [Discord セットアップ](docs/discord-setup.md) を参照
+> 💡 Discord Bot の作成方法・ID の調べ方は [Discord セットアップ](docs/discord-setup.md) を参照。
 
 ### 2. ビルド・起動
 
@@ -47,7 +65,9 @@ DISCORD_ALLOWED_USER=123456789012345678
 # Node.js 22+ と使用するAI CLIが必要
 # Claude Code: curl -fsSL https://claude.ai/install.sh | bash
 # Codex CLI:   npm install -g @openai/codex
-# Gemini CLI:  npm install -g @google/gemini-cli
+# Gemini CLI (legacy/API-key): npm install -g @google/gemini-cli
+# Cursor CLI:  curl https://cursor.com/install -fsS | bash
+# Local LLM:   Ollama (https://ollama.com) をインストール
 
 npm install
 npm run build
@@ -57,9 +77,30 @@ npm start
 npm run dev
 ```
 
+Gemini CLI backend は legacy/API-key 用です。新規セットアップでは Claude Code / Codex / Cursor CLI / Local LLM を推奨します。
+
 ### 3. 動作確認
 
 Discord で bot にメンションして話しかけてください。
+
+### Discord/Slack の代わりにブラウザで使う
+
+トークンを用意したくない・LAN 内のブラウザだけで使いたい場合は、Web Chat UI 単独でも起動できます。
+
+`.env` に以下を追加：
+
+```bash
+WEB_CHAT_ENABLED=true
+```
+
+```bash
+npm start
+```
+
+ブラウザで `http://localhost:18888` にアクセスして会話を開始。
+
+> 💡 ポート競合を避けるため Web Chat UI は明示的に `WEB_CHAT_ENABLED=true` した時だけ起動します。ポート変更は `WEB_CHAT_PORT` で。
+> 💡 Slack を使う場合は [Slack セットアップ](docs/slack-setup.md) を参照。
 
 ### 自動再起動（pm2）
 
@@ -83,10 +124,14 @@ pm2 logs xangi     # ログ確認
 | コマンド | 説明 |
 |----------|------|
 | `/new` | 新しいセッションを開始 |
-| `/clear` | セッション履歴をクリア |
+| `/stop` | 実行中のタスクを停止 |
 | `/settings` | 現在の設定を表示 |
-| `!schedule` | スケジューラー（定期実行・リマインダー） |
-| `!discord` | Discord操作（チャンネル送信・検索） |
+| `/backend` | チャンネルごとのバックエンド・モデル切り替え |
+| `xangi-cmd schedule_*` | スケジューラー（定期実行・リマインダー） |
+| `xangi-cmd discord_*` | Discord操作（履歴取得・メッセージ送信・検索等） |
+| `xangi-cmd trigger` | イベントトリガー（処理完了時にエージェントターンを起動） |
+
+応答メッセージにはボタン（Stop / New Session）が表示されます。`DISCORD_SHOW_BUTTONS=false` で非表示。
 
 詳細は [使い方ガイド](docs/usage.md) を参照してください。
 
@@ -95,13 +140,17 @@ pm2 logs xangi     # ログ確認
 コンテナ隔離環境で実行したい場合は Docker も利用できます。
 
 ```bash
+# Claude Code バックエンド
 docker compose up xangi -d --build
+
+# Local LLM バックエンド（Ollama）
+docker compose up xangi-max -d --build
+
+# GPU版（CUDA + Python + PyTorch）
+docker compose up xangi-gpu -d --build
 ```
 
-Claude Code 認証:
-```bash
-docker exec -it xangi claude
-```
+詳細は [使い方ガイド: Docker実行](docs/usage.md#docker実行) を参照してください。
 
 ### systemd サービス（推奨）
 
@@ -139,36 +188,26 @@ journalctl --user -u xangi-logomix -f    # ログ確認
 
 ## 環境変数
 
-### 必須
+### 必須（Discord 利用時）
 
 | 変数 | 説明 |
 |------|------|
 | `DISCORD_TOKEN` | Discord Bot Token |
-| `DISCORD_ALLOWED_USER` | 許可ユーザーID |
+| `DISCORD_ALLOWED_USER` | 許可ユーザーID（カンマ区切りで複数可、`*`で全員許可） |
 
-### オプション
+ブラウザ単独で使う場合は `WEB_CHAT_ENABLED=true` のみで起動可能（トークン不要）。
 
-| 変数 | 説明 | デフォルト |
-|------|------|-----------|
-| `AGENT_BACKEND` | エージェントバックエンド（`claude-code` / `codex` / `gemini`） | `claude-code` |
-| `WORKSPACE_PATH` | 作業ディレクトリ（ホストのパス） | `./workspace` |
-| `AUTO_REPLY_CHANNELS` | メンションなしで応答するチャンネルID（カンマ区切り） | - |
-| `AGENT_MODEL` | 使用するモデル | - |
-| `SKIP_PERMISSIONS` | デフォルトで許可スキップ | `false` |
-| `TIMEOUT_MS` | タイムアウト（ミリ秒） | `300000` |
-| `MAX_PROCESSES` | 同時実行プロセス数の上限 | `10` |
-| `IDLE_TIMEOUT_MS` | アイドルプロセスの自動終了時間（ミリ秒） | `14400000`（4時間） |
-| `GH_TOKEN` | GitHub CLI用トークン | - |
-| `INJECT_CHANNEL_TOPIC` | チャンネルトピックをプロンプトに注入 | `true` |
-| `INJECT_TIMESTAMP` | 現在時刻をプロンプトに注入 | `true` |
-
-全ての環境変数は [設計ドキュメント](docs/design.md) を参照してください。
+全ての環境変数（オプション含む）は [使い方ガイド](docs/usage.md#環境変数一覧) を参照してください。
 
 ## ワークスペース
 
 推奨ワークスペース: [ai-assistant-workspace](https://github.com/karaage0703/ai-assistant-workspace)
 
 スキル（メモ管理・日記・音声文字起こし・Notion連携など）がプリセットされたスターターキットです。xangi と組み合わせることで、チャットからスキルを呼び出して日常タスクを自動化できます。
+
+## 関連プロジェクト
+
+- [xangi-stackchan](https://github.com/karaage0703/xangi-stackchan) - xangi の応答をスタックチャン（M5Stack）に喋らせる・表情/首振り連動させる常駐ブリッジ。[外部イベントストリーム](docs/events.md)の SSE を購読して動作
 
 ## 書籍
 
@@ -178,10 +217,13 @@ xangi を使ったAIアシスタント構築のノウハウをまとめた書籍
 
 ## ドキュメント
 
-- [使い方ガイド](docs/usage.md) - 詳細な使い方
+- [使い方ガイド](docs/usage.md) - Docker実行・環境変数・Local LLM・複数インスタンスの運用・セッションの保持期間・トラブルシューティング
 - [Discord セットアップ](docs/discord-setup.md) - Bot作成・ID確認方法
-- [Slack セットアップ](docs/slack-setup.md) - Slack連携（非推奨）
-- [設計ドキュメント](docs/design.md) - アーキテクチャ・全環境変数・マウント設定
+- [Slack セットアップ](docs/slack-setup.md) - Slack連携
+- [LINE セットアップ](docs/line-setup.md) - LINE Messaging API 連携 (Tailscale Funnel での外部公開含む)
+- [設計ドキュメント](docs/design.md) - アーキテクチャ・設計思想・データフロー
+- [外部イベントストリーム](docs/events.md) - 応答ライフサイクルのイベント配信仕様
+- [インスタンス間チャット](docs/inter-instance-chat.md) - 複数インスタンス間のメッセージ交換・auto-talk
 
 ## Acknowledgments
 

@@ -1,16 +1,12 @@
-import { spawn, ChildProcess } from 'child_process';
-import { processManager } from './process-manager.js';
-import type { AgentRunner, RunOptions, RunResult, StreamCallbacks } from './agent-runner.js';
-import { DEFAULT_TIMEOUT_MS } from './constants.js';
+import type { RunOptions, RunResult, StreamCallbacks } from './agent-runner.js';
 import { buildSystemPrompt } from './base-runner.js';
-import type { ChatPlatform } from './config.js';
+import type { BaseRunnerOptions } from './base-runner.js';
+import { prependRuntimeContext } from './runtime-context.js';
 import { logPrompt, logResponse } from './transcript-logger.js';
+import type { ChatPlatform } from './prompts/index.js';
+import { CliRunnerBase, type CliStreamParser } from './cli-runner-core.js';
 
-export interface CodexOptions {
-  model?: string;
-  timeoutMs?: number;
-  workdir?: string;
-  skipPermissions?: boolean;
+export interface CodexOptions extends BaseRunnerOptions {
   platform?: ChatPlatform;
 }
 
@@ -21,15 +17,36 @@ interface CodexEvent {
   type: string;
   thread_id?: string;
   session_id?: string;
+  name?: string;
+  command?: string;
+  arguments?: string | Record<string, unknown>;
+  input?: string | Record<string, unknown>;
   item?: {
     id?: string;
     type?: string;
     text?: string;
+    name?: string;
+    command?: string;
+    arguments?: string | Record<string, unknown>;
+    input?: string | Record<string, unknown>;
+  };
+  payload?: {
+    type?: string;
+    name?: string;
+    command?: string;
+    arguments?: string | Record<string, unknown>;
+    input?: string | Record<string, unknown>;
+    item?: CodexEvent['item'];
   };
   usage?: {
     input_tokens?: number;
     cached_input_tokens?: number;
     output_tokens?: number;
+  };
+  // エラーイベント用（type: 'error' は message、type: 'turn.failed' は error.message）
+  message?: string;
+  error?: {
+    message?: string;
   };
   // フォールバック用
   content?: string;
@@ -39,19 +56,15 @@ interface CodexEvent {
 /**
  * Codex CLI を実行するランナー（0.98.0 対応）
  */
-export class CodexRunner implements AgentRunner {
-  private model?: string;
-  private timeoutMs: number;
-  private workdir?: string;
-  private skipPermissions: boolean;
+export class CodexRunner extends CliRunnerBase {
+  protected readonly command = 'codex';
+  protected readonly displayName = 'Codex CLI';
+  protected readonly logPrefix = 'codex';
+
   private systemPrompt: string;
-  private currentProcess: ChildProcess | null = null;
 
   constructor(options?: CodexOptions) {
-    this.model = options?.model;
-    this.timeoutMs = options?.timeoutMs ?? DEFAULT_TIMEOUT_MS;
-    this.workdir = options?.workdir;
-    this.skipPermissions = options?.skipPermissions ?? false;
+    super(options);
     this.systemPrompt = buildSystemPrompt(options?.platform);
   }
 
@@ -95,6 +108,21 @@ export class CodexRunner implements AgentRunner {
   }
 
   /**
+   * stdout の JSONL を 1 行ずつパースしてコールバックに渡す
+   */
+  private forEachJsonlEvent(output: string, fn: (event: CodexEvent) => void): void {
+    for (const line of output.split('\n')) {
+      const trimmed = line.trim();
+      if (!trimmed) continue;
+      try {
+        fn(JSON.parse(trimmed) as CodexEvent);
+      } catch {
+        // JSONパースエラーは無視
+      }
+    }
+  }
+
+  /**
    * JSONL 行からセッション ID を抽出
    */
   private extractSessionId(json: CodexEvent): string | undefined {
@@ -113,7 +141,11 @@ export class CodexRunner implements AgentRunner {
    */
   private extractText(json: CodexEvent): { text: string; isComplete: boolean } | null {
     // agent_message の完了 — 最終的な回答テキスト
-    if (json.type === 'item.completed' && json.item?.type === 'agent_message' && json.item.text) {
+    if (
+      json.type === 'item.completed' &&
+      json.item?.type === 'agent_message' &&
+      typeof json.item.text === 'string'
+    ) {
       return { text: json.item.text, isComplete: true };
     }
     // フォールバック: message イベント
@@ -127,114 +159,135 @@ export class CodexRunner implements AgentRunner {
     return null;
   }
 
-  async run(prompt: string, options?: RunOptions): Promise<RunResult> {
-    const args = this.buildArgs(prompt, options);
+  /**
+   * JSONL 行から Codex 側のエラーメッセージを抽出する。
+   * Codex は失敗時に stdout へ `error` / `turn.failed` イベントを流すが、
+   * exit code だけ見ていると「利用上限到達」等の本当の理由が握り潰される。
+   */
+  private extractErrorMessage(json: CodexEvent): string | undefined {
+    if (json.type === 'error' && json.message) {
+      return json.message;
+    }
+    if (json.type === 'turn.failed' && json.error?.message) {
+      return json.error.message;
+    }
+    return undefined;
+  }
 
-    const sessionInfo = options?.sessionId
-      ? ` (session: ${options.sessionId.slice(0, 8)}...)`
-      : ' (new)';
-    console.log(`[codex] Executing in ${this.workdir || 'default dir'}${sessionInfo}`);
+  private parseToolInput(input: unknown): Record<string, unknown> {
+    if (!input) return {};
+    if (typeof input === 'object' && !Array.isArray(input)) {
+      return input as Record<string, unknown>;
+    }
+    if (typeof input === 'string') {
+      const trimmed = input.trim();
+      if (!trimmed) return {};
+      try {
+        const parsed = JSON.parse(trimmed);
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          return parsed as Record<string, unknown>;
+        }
+      } catch {
+        // Fall through to a compact raw input summary.
+      }
+      return { input: trimmed };
+    }
+    return { input: String(input) };
+  }
 
-    // トランスクリプトログ: 送信プロンプトを記録
-    if (options?.channelId && this.workdir) {
-      logPrompt(this.workdir, options.channelId, prompt, options?.sessionId);
+  private extractToolUse(
+    json: CodexEvent
+  ): { name: string; input: Record<string, unknown> } | null {
+    const item = json.item ?? json.payload?.item;
+    const payload = json.payload;
+    const candidate = item ?? payload ?? json;
+    const type = candidate.type;
+
+    if (type === 'command_execution') {
+      if (!candidate.command) return null;
+      return {
+        name: 'Bash',
+        input: { command: candidate.command },
+      };
     }
 
-    const { stdout, sessionId } = await this.execute(args, options?.channelId);
+    if (type !== 'function_call' && type !== 'custom_tool_call' && type !== 'tool_call') {
+      return null;
+    }
+
+    const name = candidate.name;
+    if (!name) return null;
+    return {
+      name,
+      input: this.parseToolInput(candidate.arguments ?? candidate.input),
+    };
+  }
+
+  private isStaleResumeError(error: unknown): boolean {
+    const message = error instanceof Error ? error.message : String(error);
+    return message.includes('thread/resume failed') || message.includes('no rollout found');
+  }
+
+  async run(rawPrompt: string, options?: RunOptions): Promise<RunResult> {
+    const prompt = prependRuntimeContext(rawPrompt);
+    const args = this.buildArgs(prompt, options);
+
+    this.logExecution('Executing', options);
+
+    // トランスクリプトログ: 送信プロンプトを記録
+    if (options?.appSessionId && this.workdir) {
+      logPrompt(this.workdir, options.appSessionId, prompt);
+    }
+
+    const collectOpts = {
+      exitErrorDetail: (stdout: string) => {
+        let detail: string | undefined;
+        this.forEachJsonlEvent(stdout, (event) => {
+          const errMsg = this.extractErrorMessage(event);
+          if (errMsg) detail = errMsg;
+        });
+        return detail;
+      },
+    };
+
+    let stdout: string;
+    try {
+      stdout = await this.collectOutput(args, options?.channelId, collectOpts);
+    } catch (error) {
+      if (!options?.sessionId || !this.isStaleResumeError(error)) {
+        throw error;
+      }
+      console.warn(
+        `[codex] Resume failed for stale thread ${options.sessionId.slice(0, 8)}..., retrying with a new session`
+      );
+      const retryArgs = this.buildArgs(prompt, { ...options, sessionId: undefined });
+      stdout = await this.collectOutput(retryArgs, options?.channelId, collectOpts);
+    }
+
+    let sessionId = '';
+    this.forEachJsonlEvent(stdout, (event) => {
+      const sid = this.extractSessionId(event);
+      if (sid) sessionId = sid;
+    });
     const result = this.extractResult(stdout);
 
     // トランスクリプトログ: 応答を記録
-    if (options?.channelId && this.workdir) {
-      logResponse(this.workdir, options.channelId, { result, sessionId });
+    if (options?.appSessionId && this.workdir) {
+      logResponse(this.workdir, options.appSessionId, { result, sessionId });
     }
 
     return { result, sessionId };
   }
 
-  private execute(
-    args: string[],
-    channelId?: string
-  ): Promise<{ stdout: string; sessionId: string }> {
-    return new Promise((resolve, reject) => {
-      const proc = spawn('codex', args, {
-        stdio: ['ignore', 'pipe', 'pipe'],
-        cwd: this.workdir,
-      });
-      this.currentProcess = proc;
-
-      if (channelId) {
-        processManager.register(channelId, proc);
-      }
-
-      let stdout = '';
-      let stderr = '';
-      let sessionId = '';
-
-      proc.stdout.on('data', (data) => {
-        const chunk = data.toString();
-        stdout += chunk;
-
-        const lines = chunk.split('\n');
-        for (const line of lines) {
-          if (!line.trim()) continue;
-          try {
-            const json = JSON.parse(line) as CodexEvent;
-            const sid = this.extractSessionId(json);
-            if (sid) sessionId = sid;
-          } catch {
-            // JSONパースエラーは無視
-          }
-        }
-      });
-
-      proc.stderr.on('data', (data) => {
-        stderr += data.toString();
-      });
-
-      const timeout = setTimeout(() => {
-        proc.kill();
-        this.currentProcess = null;
-        reject(new Error(`Codex CLI timed out after ${this.timeoutMs}ms`));
-      }, this.timeoutMs);
-
-      proc.on('close', (code) => {
-        clearTimeout(timeout);
-        this.currentProcess = null;
-
-        if (code !== 0) {
-          reject(new Error(`Codex CLI exited with code ${code}: ${stderr}`));
-          return;
-        }
-
-        resolve({ stdout, sessionId });
-      });
-
-      proc.on('error', (err) => {
-        clearTimeout(timeout);
-        this.currentProcess = null;
-        reject(new Error(`Failed to spawn Codex CLI: ${err.message}`));
-      });
-    });
-  }
-
   private extractResult(output: string): string {
-    const lines = output.trim().split('\n');
     const messageParts: string[] = [];
 
-    for (const line of lines) {
-      if (!line.trim()) continue;
-      try {
-        const json = JSON.parse(line) as CodexEvent;
-        const extracted = this.extractText(json);
-        if (extracted) {
-          if (extracted.isComplete) {
-            messageParts.push(extracted.text);
-          }
-        }
-      } catch {
-        // JSONパースエラーは無視
+    this.forEachJsonlEvent(output, (event) => {
+      const extracted = this.extractText(event);
+      if (extracted?.isComplete) {
+        messageParts.push(extracted.text);
       }
-    }
+    });
 
     // 最後の agent_message を使用（複数ターンの場合）
     return messageParts.length > 0 ? messageParts[messageParts.length - 1] : output;
@@ -244,148 +297,101 @@ export class CodexRunner implements AgentRunner {
    * ストリーミング実行
    */
   async runStream(
-    prompt: string,
+    rawPrompt: string,
     callbacks: StreamCallbacks,
     options?: RunOptions
   ): Promise<RunResult> {
+    const prompt = prependRuntimeContext(rawPrompt);
     const args = this.buildArgs(prompt, options);
 
-    const sessionInfo = options?.sessionId
-      ? ` (session: ${options.sessionId.slice(0, 8)}...)`
-      : ' (new)';
-    console.log(`[codex] Streaming in ${this.workdir || 'default dir'}${sessionInfo}`);
+    this.logExecution('Streaming', options);
 
     // トランスクリプトログ: 送信プロンプトを記録
-    if (options?.channelId && this.workdir) {
-      logPrompt(this.workdir, options.channelId, prompt, options?.sessionId);
+    if (options?.appSessionId && this.workdir) {
+      logPrompt(this.workdir, options.appSessionId, prompt);
     }
 
-    return this.executeStream(args, callbacks, options?.channelId);
-  }
-
-  private executeStream(
-    args: string[],
-    callbacks: StreamCallbacks,
-    channelId?: string
-  ): Promise<RunResult> {
-    return new Promise((resolve, reject) => {
-      const proc = spawn('codex', args, {
-        stdio: ['ignore', 'pipe', 'pipe'],
-        cwd: this.workdir,
-      });
-      this.currentProcess = proc;
-
-      if (channelId) {
-        processManager.register(channelId, proc);
+    const onComplete = (result: RunResult) => {
+      // トランスクリプトログ: 応答を記録
+      if (options?.appSessionId && this.workdir) {
+        logResponse(this.workdir, options.appSessionId, {
+          result: result.result,
+          sessionId: result.sessionId,
+        });
       }
+    };
 
-      let fullText = '';
-      let sessionId = '';
-      let buffer = '';
-
-      proc.stdout.on('data', (data) => {
-        buffer += data.toString();
-        const lines = buffer.split('\n');
-        buffer = lines.pop() || '';
-
-        for (const line of lines) {
-          if (!line.trim()) continue;
-          try {
-            const json = JSON.parse(line) as CodexEvent;
-
-            // セッションID抽出
-            const sid = this.extractSessionId(json);
-            if (sid) sessionId = sid;
-
-            // テキスト抽出
-            const extracted = this.extractText(json);
-            if (extracted) {
-              fullText = extracted.text;
-              callbacks.onText?.(extracted.text, fullText);
-            }
-
-            // トークン使用量ログ
-            if (json.type === 'turn.completed' && json.usage) {
-              console.log(
-                `[codex] Usage: input=${json.usage.input_tokens} (cached=${json.usage.cached_input_tokens ?? 0}), output=${json.usage.output_tokens}`
-              );
-            }
-          } catch {
-            // JSONパースエラーは無視
-          }
-        }
+    try {
+      return await this.executeStreamCore(args, callbacks, {
+        channelId: options?.channelId,
+        notifyOnError: false,
+        onComplete,
       });
-
-      proc.stderr.on('data', (data) => {
-        console.error('[codex] stderr:', data.toString());
+    } catch (error) {
+      if (!options?.sessionId || !this.isStaleResumeError(error)) {
+        const err = error instanceof Error ? error : new Error(String(error));
+        callbacks.onError?.(err);
+        throw error;
+      }
+      console.warn(
+        `[codex] Resume failed for stale thread ${options.sessionId.slice(0, 8)}..., retrying with a new session`
+      );
+      const retryArgs = this.buildArgs(prompt, { ...options, sessionId: undefined });
+      return this.executeStreamCore(retryArgs, callbacks, {
+        channelId: options?.channelId,
+        onComplete,
       });
-
-      const timeout = setTimeout(() => {
-        proc.kill();
-        this.currentProcess = null;
-        const error = new Error(`Codex CLI timed out after ${this.timeoutMs}ms`);
-        callbacks.onError?.(error);
-        reject(error);
-      }, this.timeoutMs);
-
-      proc.on('close', (code) => {
-        clearTimeout(timeout);
-        this.currentProcess = null;
-
-        // 残りのバッファを処理
-        if (buffer.trim()) {
-          try {
-            const json = JSON.parse(buffer) as CodexEvent;
-            const sid = this.extractSessionId(json);
-            if (sid) sessionId = sid;
-            const extracted = this.extractText(json);
-            if (extracted) {
-              fullText = extracted.text;
-            }
-          } catch {
-            // JSONパースエラーは無視
-          }
-        }
-
-        if (code !== 0) {
-          const error = new Error(`Codex CLI exited with code ${code}`);
-          callbacks.onError?.(error);
-          reject(error);
-          return;
-        }
-
-        const result: RunResult = { result: fullText, sessionId };
-
-        // トランスクリプトログ: 応答を記録
-        if (channelId && this.workdir) {
-          logResponse(this.workdir, channelId, { result: fullText, sessionId });
-        }
-
-        callbacks.onComplete?.(result);
-        resolve(result);
-      });
-
-      proc.on('error', (err) => {
-        clearTimeout(timeout);
-        this.currentProcess = null;
-        const error = new Error(`Failed to spawn Codex CLI: ${err.message}`);
-        callbacks.onError?.(error);
-        reject(error);
-      });
-    });
+    }
   }
 
-  /**
-   * 現在処理中のリクエストをキャンセル
-   */
-  cancel(): boolean {
-    if (!this.currentProcess) {
-      return false;
-    }
+  protected createStreamParser(callbacks: StreamCallbacks): CliStreamParser {
+    let fullText = '';
+    let sessionId = '';
+    let errorMessage: string | undefined;
+    const emittedToolIds = new Set<string>();
 
-    console.log('[codex] Cancelling current request');
-    this.currentProcess.kill();
-    this.currentProcess = null;
-    return true;
+    return {
+      handleEvent: (json, phase) => {
+        const event = json as CodexEvent;
+
+        // セッションID抽出
+        const sid = this.extractSessionId(event);
+        if (sid) sessionId = sid;
+
+        // エラーイベント抽出（利用上限到達などの本当の理由）
+        const errMsg = this.extractErrorMessage(event);
+        if (errMsg) errorMessage = errMsg;
+
+        const toolUse = this.extractToolUse(event);
+        if (toolUse) {
+          const itemId = event.item?.id ?? event.payload?.item?.id;
+          const eventKey = itemId ?? `${toolUse.name}:${JSON.stringify(toolUse.input)}`;
+          if (!emittedToolIds.has(eventKey)) {
+            emittedToolIds.add(eventKey);
+            callbacks.onToolUse?.(toolUse.name, toolUse.input);
+          }
+        }
+
+        // テキスト抽出
+        const extracted = this.extractText(event);
+        if (extracted) {
+          fullText = extracted.text;
+          if (phase === 'stream') {
+            callbacks.onText?.(extracted.text, fullText);
+          }
+        }
+
+        // トークン使用量ログ
+        if (phase === 'stream' && event.type === 'turn.completed' && event.usage) {
+          console.log(
+            `[codex] Usage: input=${event.usage.input_tokens} (cached=${event.usage.cached_input_tokens ?? 0}), output=${event.usage.output_tokens}`
+          );
+        }
+
+        return undefined;
+      },
+      finalize: () => ({ result: fullText, sessionId }),
+      exitErrorDetail: () => errorMessage,
+    };
   }
 }

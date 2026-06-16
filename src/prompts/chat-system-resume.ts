@@ -2,17 +2,7 @@
  * セッション再開時（--resume）のシステムプロンプト
  */
 import type { ChatPlatform } from './xangi-commands.js';
-
-function getPlatformLabel(platform?: ChatPlatform): string {
-  switch (platform) {
-    case 'discord':
-      return 'チャットプラットフォーム（Discord）';
-    case 'slack':
-      return 'チャットプラットフォーム（Slack）';
-    default:
-      return 'チャットプラットフォーム（Discord/Slack）';
-  }
-}
+import { getPlatformLabel } from './platform-labels.js';
 
 export function buildChatSystemResume(platform?: ChatPlatform): string {
   const label = getPlatformLabel(platform);

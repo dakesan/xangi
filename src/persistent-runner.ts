@@ -1,11 +1,21 @@
 import { spawn, ChildProcess } from 'child_process';
 import { EventEmitter } from 'events';
-import type { RunOptions, RunResult, StreamCallbacks, AgentRunner } from './agent-runner.js';
-import { mergeTexts, sanitizeSurrogates } from './agent-runner.js';
-import { DEFAULT_TIMEOUT_MS } from './constants.js';
+import type {
+  RunOptions,
+  RunResult,
+  StreamCallbacks,
+  AgentRunner,
+  TimeoutState,
+  ExtendTimeoutResult,
+} from './agent-runner.js';
+import { mergeTexts, sanitizeSurrogates, prependRuntimeContext } from './agent-runner.js';
+import { stripToolCallArtifacts, finalizeDisplayText } from './tool-call-sanitize.js';
+import { DEFAULT_TIMEOUT_MS, MAX_TIMEOUT_MS, TIMEOUT_EXTEND_ENABLED } from './constants.js';
 import { buildPersistentSystemPrompt } from './base-runner.js';
 import type { ChatPlatform } from './prompts/index.js';
 import { logPrompt, logResponse, logError } from './transcript-logger.js';
+import { buildCliEnv } from './cli-process.js';
+import { appendJsonlChunk } from './jsonl-buffer.js';
 
 /**
  * リクエストキューのアイテム
@@ -43,12 +53,22 @@ export class PersistentRunner extends EventEmitter implements AgentRunner {
   private model?: string;
   private effort?: string;
   private timeoutMs: number;
+  /** 動的延長の絶対上限 (リクエスト開始時刻 + maxTimeoutMs)。constants.MAX_TIMEOUT_MS で固定 */
+  private readonly maxTimeoutMs: number;
+  /** 現在のリクエスト用のタイムアウト状態 (currentItem が null のときは未設定) */
+  private currentTimeoutHandle: ReturnType<typeof setTimeout> | null = null;
+  private currentRequestStartedAt = 0;
+  private currentTimeoutAt = 0;
+  private currentMaxTimeoutAt = 0;
+  /** 累積タイムアウト幅 (初期は timeoutMs、extendTimeout で増える) */
+  private currentTimeoutMs = 0;
   private workdir?: string;
   private skipPermissions: boolean;
   private chrome: boolean;
   private systemPrompt: string;
   private resumeSessionId?: string; // プロセス再起動時に --resume で復元するセッションID
   private channelId?: string; // トランスクリプトログ用
+  private appSessionId?: string; // xangi側のセッションID
 
   constructor(options?: {
     model?: string;
@@ -64,11 +84,19 @@ export class PersistentRunner extends EventEmitter implements AgentRunner {
     this.model = options?.model;
     this.effort = options?.effort;
     this.timeoutMs = options?.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+    this.maxTimeoutMs = MAX_TIMEOUT_MS;
     this.workdir = options?.workdir;
     this.skipPermissions = options?.skipPermissions ?? false;
     this.chrome = options?.chrome ?? false;
     this.systemPrompt = buildPersistentSystemPrompt(options?.platform);
     this.channelId = options?.channelId;
+  }
+
+  /**
+   * appSessionIdを設定（外部から呼ぶ）
+   */
+  setAppSessionId(appSessionId: string): void {
+    this.appSessionId = appSessionId;
   }
 
   /**
@@ -130,30 +158,49 @@ export class PersistentRunner extends EventEmitter implements AgentRunner {
 
     console.log('[persistent-runner] Starting persistent process...');
 
-    this.process = spawn('claude', args, {
+    const proc = spawn('claude', args, {
       stdio: ['pipe', 'pipe', 'pipe'],
       cwd: this.workdir,
+      env: buildCliEnv(this.channelId),
     });
+    this.process = proc;
     this.processAlive = true;
 
-    this.process.stdout?.on('data', (data) => this.handleOutput(data.toString()));
-    this.process.stderr?.on('data', (data) => {
+    proc.stdout?.on('data', (data) => this.handleOutput(data.toString()));
+    proc.stderr?.on('data', (data) => {
       console.error('[persistent-runner] stderr:', data.toString());
     });
 
-    this.process.on('close', (code) => {
+    proc.on('close', (code) => {
+      // kill 後に次のプロセスを起動済みの場合、古いプロセスの close が遅れて
+      // 届くことがある。新プロセスの状態 (process / currentItem / buffer) を
+      // 壊さないよう、別プロセスに置き換わっている場合のみ無視する。
+      // this.process === null (cancel/timeout が kill 直後に null 化した) の
+      // 場合はこの close が現行プロセスの死亡通知そのものなので、後始末
+      // (cancelling リセット + キュー再開) を必ず実行する。null まで stale
+      // 扱いすると、キューに並んだ次のリクエストが永久に開始されない
+      if (this.process !== null && this.process !== proc) {
+        console.log(`[persistent-runner] Stale process exited with code ${code} (ignored)`);
+        return;
+      }
+
       console.log(`[persistent-runner] Process exited with code ${code}`);
       const wasShuttingDown = this.shuttingDown;
       this.process = null;
       this.processAlive = false;
       this.buffer = ''; // バッファをクリア
 
-      // シャットダウン中またはキャンセル中なら正常終了
+      // シャットダウン中またはキャンセル中なら正常終了。
+      // ただし currentItem が残っていたら必ず reject する（reject しないと
+      // 呼び出し側の Promise が永久に settle せず、Discord 等のメッセージが
+      // ライブツール履歴のまま固定される。issue #286）
       if (wasShuttingDown) {
+        this.failCurrentItem(new Error(`Process exited during shutdown (code ${code})`));
         return;
       }
       if (this.cancelling) {
         this.cancelling = false;
+        this.failCurrentItem(new Error(`Process exited during cancellation (code ${code})`));
         // キューに次のリクエストがあれば処理
         if (this.queue.length > 0) {
           this.processNext();
@@ -169,10 +216,7 @@ export class PersistentRunner extends EventEmitter implements AgentRunner {
       );
 
       // 現在処理中のリクエストがあればエラーで終了
-      if (this.currentItem) {
-        this.currentItem.reject(new Error(`Process exited unexpectedly with code ${code}`));
-        this.currentItem = null;
-      }
+      this.failCurrentItem(new Error(`Process exited unexpectedly with code ${code}`));
 
       // サーキットブレーカーがオープンでなければ再処理
       if (this.queue.length > 0 && this.crashCount < PersistentRunner.MAX_CRASHES) {
@@ -200,31 +244,40 @@ export class PersistentRunner extends EventEmitter implements AgentRunner {
       }
     });
 
-    this.process.on('error', (err) => {
+    proc.on('error', (err) => {
       console.error('[persistent-runner] Process error:', err);
+      if (this.process !== null && this.process !== proc) return; // 別プロセスに置き換わり済みのエラーは無視
       this.process = null;
       this.processAlive = false;
 
-      if (this.currentItem) {
-        this.currentItem.reject(err);
-        this.currentItem = null;
-      }
+      this.failCurrentItem(err);
     });
 
-    return this.process;
+    return proc;
+  }
+
+  /**
+   * 現在処理中のリクエストをエラーで終了させる（未設定なら no-op）。
+   * close / error / processNext 内の例外など「どの経路でプロセスを失っても
+   * 呼び出し側の Promise を必ず settle させる」ための共通出口。
+   */
+  private failCurrentItem(error: Error): void {
+    if (!this.currentItem) return;
+    const item = this.currentItem;
+    this.currentItem = null;
+    this.fullText = '';
+    item.callbacks?.onError?.(error);
+    item.reject(error);
   }
 
   /**
    * stdout からの出力を処理
    */
   private handleOutput(data: string): void {
-    this.buffer += data;
-    const lines = this.buffer.split('\n');
-    this.buffer = lines.pop() || '';
+    const parsed = appendJsonlChunk(this.buffer, data);
+    this.buffer = parsed.buffer;
 
-    for (const line of lines) {
-      if (!line.trim()) continue;
-
+    for (const line of parsed.lines) {
       try {
         const json = JSON.parse(line);
         this.handleJsonMessage(json);
@@ -260,8 +313,14 @@ export class PersistentRunner extends EventEmitter implements AgentRunner {
     if (json.type === 'assistant' && json.message?.content) {
       for (const block of json.message.content) {
         if (block.type === 'text' && block.text) {
-          this.fullText += block.text;
-          this.currentItem?.callbacks?.onText?.(block.text, this.fullText);
+          const clean = stripToolCallArtifacts(block.text);
+          if (clean) {
+            this.fullText += clean;
+            this.currentItem?.callbacks?.onText?.(clean, this.fullText);
+          }
+        }
+        if (block.type === 'tool_use' && block.name) {
+          this.currentItem?.callbacks?.onToolUse?.(block.name, block.input ?? {});
         }
         if (block.type === 'tool_use' && block.name) {
           this.currentItem?.callbacks?.onToolUse?.(block.name, block.input ?? {});
@@ -274,12 +333,18 @@ export class PersistentRunner extends EventEmitter implements AgentRunner {
         this.sessionId = json.session_id;
       }
 
+      // providerSessionIdをemit（sessions.tsへの後付け保存用）
+      if (json.session_id) {
+        this.emit('provider-session-id', json.session_id);
+      }
+
       // トランスクリプトログ: 最終結果を記録
-      if (this.channelId && this.workdir) {
+      const resultAppSessionId = this.currentItem?.options?.appSessionId || this.appSessionId;
+      if (resultAppSessionId && this.workdir) {
         if (json.is_error) {
-          logError(this.workdir, this.channelId, json.result || 'Unknown error', this.sessionId);
+          logError(this.workdir, resultAppSessionId, json.result || 'Unknown error');
         } else {
-          logResponse(this.workdir, this.channelId, json as Record<string, unknown>);
+          logResponse(this.workdir, resultAppSessionId, json as Record<string, unknown>);
         }
       }
 
@@ -328,11 +393,13 @@ export class PersistentRunner extends EventEmitter implements AgentRunner {
         // ストリーミング中の累積テキストと最終 result をマージ
         // （ツール呼び出し前のテキストが result から消えるのを防ぐ）
         if (json.result) {
-          this.fullText = mergeTexts(this.fullText, json.result);
+          this.fullText = mergeTexts(this.fullText, stripToolCallArtifacts(json.result));
         }
 
         const result: RunResult = {
-          result: this.fullText,
+          // 本文が空（strip 後に空 / モデルが本文を出さず end_turn）の場合は
+          // 誤解を招く `✅` ではなく正直な fallback を返す
+          result: finalizeDisplayText(this.fullText),
           sessionId: this.sessionId,
         };
 
@@ -359,33 +426,93 @@ export class PersistentRunner extends EventEmitter implements AgentRunner {
     this.currentItem = this.queue.shift()!;
     this.fullText = '';
 
-    const proc = this.ensureProcess();
+    // ensureProcess はサーキットブレーカーオープン時に throw する。
+    // processNext は close イベントハンドラ等からも呼ばれるため、throw を
+    // 伝播させると currentItem が reject されないまま宙吊りになる (issue #286)
+    let proc: ChildProcess;
+    try {
+      proc = this.ensureProcess();
+    } catch (err) {
+      this.failCurrentItem(err instanceof Error ? err : new Error(String(err)));
+      return;
+    }
 
     // セッション継続のためのオプションを追加
+    // runtime context (cwd/repo/container) を毎ターン prompt 先頭に prepend：
+    // 常駐プロセスの --append-system-prompt は起動時固定なので、ここで注入する
     const message = {
       type: 'user',
       message: {
         role: 'user',
-        content: sanitizeSurrogates(this.currentItem.prompt),
+        content: prependRuntimeContext(sanitizeSurrogates(this.currentItem.prompt)),
       },
     };
 
     console.log(`[persistent-runner] Sending request (queue: ${this.queue.length} remaining)`);
 
+    // appSessionIdはリクエストのoptionsから取得（/new時に変わるため）
+    const reqAppSessionId = this.currentItem.options?.appSessionId || this.appSessionId;
+
     // トランスクリプトログ: 送信プロンプトを記録
-    if (this.channelId && this.workdir) {
-      logPrompt(this.workdir, this.channelId, this.currentItem.prompt, this.sessionId || undefined);
+    if (reqAppSessionId && this.workdir) {
+      logPrompt(this.workdir, reqAppSessionId, this.currentItem.prompt);
     }
 
-    proc.stdin?.write(JSON.stringify(message) + '\n');
+    try {
+      proc.stdin?.write(JSON.stringify(message) + '\n');
+    } catch (err) {
+      // stdin が既に閉じている (プロセス死亡直後など) 場合も Promise を settle させる
+      this.failCurrentItem(err instanceof Error ? err : new Error(String(err)));
+      return;
+    }
 
     // タイムアウト設定: タイムアウト時はプロセスをkillして状態をクリーンに
-    const timeout = setTimeout(() => {
+    // timeoutAt / maxTimeoutAt をリソース化し、延長 API から張り替えできるようにする
+    const now = Date.now();
+    this.currentRequestStartedAt = now;
+    this.currentTimeoutMs = this.timeoutMs;
+    this.currentTimeoutAt = now + this.timeoutMs;
+    this.currentMaxTimeoutAt = now + this.maxTimeoutMs;
+    this.scheduleTimeout(this.timeoutMs);
+    // 起動時イベント: web-chat や consumer 側 (xangi-pets 等) が「残り時間表示」を
+    // 立てられるよう、channelId と timeoutAt をセットで知らせる
+    this.emit('timeout-started', {
+      channelId: this.channelId,
+      timeoutAt: this.currentTimeoutAt,
+      maxTimeoutAt: this.currentMaxTimeoutAt,
+      timeoutMs: this.currentTimeoutMs,
+    });
+
+    // タイムアウトをクリアするためにresolve/rejectをラップ
+    const originalResolve = this.currentItem.resolve;
+    const originalReject = this.currentItem.reject;
+
+    this.currentItem.resolve = (result) => {
+      this.clearCurrentTimeout('completed');
+      originalResolve(result);
+    };
+
+    this.currentItem.reject = (error) => {
+      this.clearCurrentTimeout('rejected');
+      originalReject(error);
+    };
+  }
+
+  /**
+   * 残り ms 後にタイムアウトを発火する setTimeout を張る。
+   * 既存ハンドラがあれば必ず先に clearTimeout する。
+   */
+  private scheduleTimeout(remainingMs: number): void {
+    if (this.currentTimeoutHandle) {
+      clearTimeout(this.currentTimeoutHandle);
+    }
+    this.currentTimeoutHandle = setTimeout(() => {
+      this.currentTimeoutHandle = null;
       if (this.currentItem) {
         console.warn(
-          `[persistent-runner] Request timed out after ${this.timeoutMs}ms. Killing process.`
+          `[persistent-runner] Request timed out after ${this.currentTimeoutMs}ms. Killing process.`
         );
-        const error = new Error(`Request timed out after ${this.timeoutMs}ms`);
+        const error = new Error(`Request timed out after ${this.currentTimeoutMs}ms`);
         this.currentItem.callbacks?.onError?.(error);
         this.currentItem.reject(error);
         this.currentItem = null;
@@ -399,22 +526,113 @@ export class PersistentRunner extends EventEmitter implements AgentRunner {
           this.buffer = '';
         }
 
+        this.emit('timeout-cleared', { channelId: this.channelId, reason: 'timeout' });
+        this.resetTimeoutState();
         this.processNext();
       }
-    }, this.timeoutMs);
+    }, remainingMs);
+  }
 
-    // タイムアウトをクリアするためにresolve/rejectをラップ
-    const originalResolve = this.currentItem.resolve;
-    const originalReject = this.currentItem.reject;
+  /**
+   * タイムアウト状態をリセット (timeoutAt 等を 0 に)。
+   * scheduleTimeout を呼び直す前にも使うので emit はしない。
+   */
+  private resetTimeoutState(): void {
+    if (this.currentTimeoutHandle) {
+      clearTimeout(this.currentTimeoutHandle);
+      this.currentTimeoutHandle = null;
+    }
+    this.currentRequestStartedAt = 0;
+    this.currentTimeoutAt = 0;
+    this.currentMaxTimeoutAt = 0;
+    this.currentTimeoutMs = 0;
+  }
 
-    this.currentItem.resolve = (result) => {
-      clearTimeout(timeout);
-      originalResolve(result);
+  /**
+   * リクエスト完了/失敗時にタイムアウトをクリアし、`timeout-cleared` イベントを 1 回だけ emit する。
+   * resolve/reject 両方から呼ばれるので、既に clear 済みなら no-op。
+   */
+  private clearCurrentTimeout(reason: 'completed' | 'rejected' | 'cancelled'): void {
+    if (this.currentTimeoutHandle || this.currentTimeoutAt) {
+      this.emit('timeout-cleared', { channelId: this.channelId, reason });
+    }
+    this.resetTimeoutState();
+  }
+
+  /**
+   * 現在のタイムアウト状態を返す (UI 表示用)。
+   * currentItem が null のときは active=false。
+   *
+   * AgentRunner interface との整合性のため channelId 引数を受けるが、
+   * PersistentRunner は 1 ランナー = 1 チャンネル束縛なので参照しない。
+   */
+  getTimeoutState(_channelId?: string): TimeoutState {
+    if (!this.currentItem || this.currentTimeoutAt === 0) {
+      return { active: false };
+    }
+    return {
+      active: true,
+      timeoutAt: this.currentTimeoutAt,
+      maxTimeoutAt: this.currentMaxTimeoutAt,
+      remainingMs: Math.max(0, this.currentTimeoutAt - Date.now()),
+      timeoutMs: this.currentTimeoutMs,
     };
+  }
 
-    this.currentItem.reject = (error) => {
-      clearTimeout(timeout);
-      originalReject(error);
+  /**
+   * 現在のリクエストのタイムアウトを延長する。
+   * 上限 (currentMaxTimeoutAt) を超える指定は 'max_timeout_exceeded' で拒否し、
+   * 上限超過は起こらないので timeoutAt は上限まで切り詰めない (UI は 409 を見て disabled にする)。
+   *
+   * AgentRunner interface との整合性のため channelId 引数を受けるが、
+   * PersistentRunner は 1 ランナー = 1 チャンネル束縛なので参照しない。
+   */
+  extendTimeout(_channelId: string | undefined, additionalMs?: number): ExtendTimeoutResult {
+    if (!TIMEOUT_EXTEND_ENABLED) {
+      return { ok: false, reason: 'unsupported' };
+    }
+    if (!this.currentItem || this.currentTimeoutAt === 0) {
+      return { ok: false, reason: 'no_active_request' };
+    }
+    const currentRemaining = Math.max(0, this.currentTimeoutAt - Date.now());
+    // additionalMs 省略時は残り時間を加算 → 結果として残り時間が 2 倍 (residual * 2)
+    const ms = additionalMs ?? currentRemaining;
+    if (!Number.isFinite(ms) || ms <= 0) {
+      return { ok: false, reason: 'no_active_request' };
+    }
+    const requested = this.currentTimeoutAt + ms;
+    if (requested > this.currentMaxTimeoutAt) {
+      return {
+        ok: false,
+        reason: 'max_timeout_exceeded',
+        maxTimeoutAt: this.currentMaxTimeoutAt,
+      };
+    }
+
+    this.currentTimeoutAt = requested;
+    this.currentTimeoutMs += ms;
+    const remainingMs = Math.max(0, this.currentTimeoutAt - Date.now());
+    this.scheduleTimeout(remainingMs);
+
+    console.log(
+      `[persistent-runner] Timeout extended by ${ms}ms ` +
+        `(timeoutAt=${new Date(this.currentTimeoutAt).toISOString()}, remaining=${remainingMs}ms)`
+    );
+
+    this.emit('timeout-extended', {
+      channelId: this.channelId,
+      timeoutAt: this.currentTimeoutAt,
+      maxTimeoutAt: this.currentMaxTimeoutAt,
+      timeoutMs: this.currentTimeoutMs,
+      remainingMs,
+    });
+
+    return {
+      ok: true,
+      timeoutAt: this.currentTimeoutAt,
+      remainingMs,
+      timeoutMs: this.currentTimeoutMs,
+      maxTimeoutAt: this.currentMaxTimeoutAt,
     };
   }
 
@@ -478,26 +696,27 @@ export class PersistentRunner extends EventEmitter implements AgentRunner {
    * プロセスを終了
    */
   shutdown(): void {
+    // プロセスが無くても queue / currentItem は必ず reject する。
+    // 「process が null のときに何もしない」と、待っている Promise が
+    // 永久に settle しない (issue #286)
+    this.shuttingDown = true;
+
     if (this.process) {
       console.log('[persistent-runner] Shutting down persistent process...');
-      this.shuttingDown = true;
       this.process.stdin?.end();
       this.process.kill();
       this.process = null;
       this.processAlive = false;
       this.buffer = '';
-
-      // キューに残っているリクエストをキャンセル
-      for (const item of this.queue) {
-        item.reject(new Error('Runner is shutting down'));
-      }
-      this.queue = [];
-
-      if (this.currentItem) {
-        this.currentItem.reject(new Error('Runner is shutting down'));
-        this.currentItem = null;
-      }
     }
+
+    // キューに残っているリクエストをキャンセル
+    for (const item of this.queue) {
+      item.reject(new Error('Runner is shutting down'));
+    }
+    this.queue = [];
+
+    this.failCurrentItem(new Error('Runner is shutting down'));
   }
 
   /**
@@ -532,10 +751,12 @@ export class PersistentRunner extends EventEmitter implements AgentRunner {
   }
 
   /**
-   * リクエストを処理中かどうか
+   * リクエストを処理中（または待機中）か。
+   * runner-manager のアイドル回収が「実行中の長時間ターン」を誤って
+   * シャットダウンしないための判定に使う (issue #286)
    */
   isBusy(): boolean {
-    return this.currentItem !== null;
+    return this.currentItem !== null || this.queue.length > 0;
   }
 
   /**

@@ -15,10 +15,20 @@ describe('config', () => {
   it('should throw error when no tokens are set', async () => {
     delete process.env.DISCORD_TOKEN;
     delete process.env.SLACK_BOT_TOKEN;
+    delete process.env.WEB_CHAT_ENABLED;
 
     // キャッシュをクリアして再インポート
     const { loadConfig } = await import('../src/config.js');
-    expect(() => loadConfig()).toThrow('DISCORD_TOKEN or SLACK_BOT_TOKEN');
+    expect(() => loadConfig()).toThrow('DISCORD_TOKEN');
+  });
+
+  it('should not throw when only WebChat is explicitly enabled', async () => {
+    delete process.env.DISCORD_TOKEN;
+    delete process.env.SLACK_BOT_TOKEN;
+    process.env.WEB_CHAT_ENABLED = 'true';
+
+    const { loadConfig } = await import('../src/config.js');
+    expect(() => loadConfig()).not.toThrow();
   });
 
   it('should load Discord config when DISCORD_TOKEN is set', async () => {
@@ -53,6 +63,16 @@ describe('config', () => {
     expect(config.agent.backend).toBe('codex');
   });
 
+  it('should accept cursor backend', async () => {
+    process.env.DISCORD_TOKEN = 'test-token';
+    process.env.AGENT_BACKEND = 'cursor';
+
+    const { loadConfig } = await import('../src/config.js');
+    const config = loadConfig();
+
+    expect(config.agent.backend).toBe('cursor');
+  });
+
   it('should throw error for invalid backend', async () => {
     process.env.DISCORD_TOKEN = 'test-token';
     process.env.AGENT_BACKEND = 'invalid';
@@ -83,5 +103,175 @@ describe('config', () => {
 
     expect(config.scheduler.enabled).toBe(false);
     expect(config.scheduler.startupEnabled).toBe(false);
+  });
+
+  it('should enable allowAutoreplyCommand by default', async () => {
+    process.env.DISCORD_TOKEN = 'test-token';
+    delete process.env.ALLOW_AUTOREPLY_COMMAND;
+
+    const { loadConfig } = await import('../src/config.js');
+    const config = loadConfig();
+
+    expect(config.discord.allowAutoreplyCommand).toBe(true);
+  });
+
+  it('should enable allowAutoreplyCommand when ALLOW_AUTOREPLY_COMMAND=true', async () => {
+    process.env.DISCORD_TOKEN = 'test-token';
+    process.env.ALLOW_AUTOREPLY_COMMAND = 'true';
+
+    const { loadConfig } = await import('../src/config.js');
+    const config = loadConfig();
+
+    expect(config.discord.allowAutoreplyCommand).toBe(true);
+  });
+
+  it('should disable allowAutoreplyCommand when ALLOW_AUTOREPLY_COMMAND=false', async () => {
+    process.env.DISCORD_TOKEN = 'test-token';
+    process.env.ALLOW_AUTOREPLY_COMMAND = 'false';
+
+    const { loadConfig } = await import('../src/config.js');
+    const config = loadConfig();
+
+    expect(config.discord.allowAutoreplyCommand).toBe(false);
+  });
+
+  it('should default respondToBots to empty array', async () => {
+    process.env.DISCORD_TOKEN = 'test-token';
+    delete process.env.RESPOND_TO_BOTS;
+
+    const { loadConfig } = await import('../src/config.js');
+    const config = loadConfig();
+
+    expect(config.discord.respondToBots).toEqual([]);
+  });
+
+  it('should parse RESPOND_TO_BOTS as comma-separated list', async () => {
+    process.env.DISCORD_TOKEN = 'test-token';
+    process.env.RESPOND_TO_BOTS = '111,222 , 333';
+
+    const { loadConfig } = await import('../src/config.js');
+    const config = loadConfig();
+
+    expect(config.discord.respondToBots).toEqual(['111', '222', '333']);
+  });
+
+  it('should parse RESPOND_TO_BOTS=* as wildcard', async () => {
+    process.env.DISCORD_TOKEN = 'test-token';
+    process.env.RESPOND_TO_BOTS = '*';
+
+    const { loadConfig } = await import('../src/config.js');
+    const config = loadConfig();
+
+    expect(config.discord.respondToBots).toEqual(['*']);
+  });
+
+  it('should default respondToBotsEnabled to false', async () => {
+    process.env.DISCORD_TOKEN = 'test-token';
+    delete process.env.RESPOND_TO_BOTS_ENABLED;
+
+    const { loadConfig } = await import('../src/config.js');
+    const config = loadConfig();
+
+    expect(config.discord.respondToBotsEnabled).toBe(false);
+  });
+
+  it('should set respondToBotsEnabled=true when RESPOND_TO_BOTS_ENABLED=true', async () => {
+    process.env.DISCORD_TOKEN = 'test-token';
+    process.env.RESPOND_TO_BOTS_ENABLED = 'true';
+
+    const { loadConfig } = await import('../src/config.js');
+    const config = loadConfig();
+
+    expect(config.discord.respondToBotsEnabled).toBe(true);
+  });
+
+  it('should keep respondToBotsEnabled=false when RESPOND_TO_BOTS_ENABLED=false', async () => {
+    process.env.DISCORD_TOKEN = 'test-token';
+    process.env.RESPOND_TO_BOTS_ENABLED = 'false';
+
+    const { loadConfig } = await import('../src/config.js');
+    const config = loadConfig();
+
+    expect(config.discord.respondToBotsEnabled).toBe(false);
+  });
+
+  it('should default respondToBotsMaxConsecutive to 3', async () => {
+    process.env.DISCORD_TOKEN = 'test-token';
+    delete process.env.RESPOND_TO_BOTS_MAX_CONSECUTIVE;
+
+    const { loadConfig } = await import('../src/config.js');
+    const config = loadConfig();
+
+    expect(config.discord.respondToBotsMaxConsecutive).toBe(3);
+  });
+
+  it('should parse RESPOND_TO_BOTS_MAX_CONSECUTIVE as integer', async () => {
+    process.env.DISCORD_TOKEN = 'test-token';
+    process.env.RESPOND_TO_BOTS_MAX_CONSECUTIVE = '10';
+
+    const { loadConfig } = await import('../src/config.js');
+    const config = loadConfig();
+
+    expect(config.discord.respondToBotsMaxConsecutive).toBe(10);
+  });
+
+  it('should allow respondToBotsMaxConsecutive=0 for unlimited', async () => {
+    process.env.DISCORD_TOKEN = 'test-token';
+    process.env.RESPOND_TO_BOTS_MAX_CONSECUTIVE = '0';
+
+    const { loadConfig } = await import('../src/config.js');
+    const config = loadConfig();
+
+    expect(config.discord.respondToBotsMaxConsecutive).toBe(0);
+  });
+
+  it('should enable allowRespondToBotsCommand by default', async () => {
+    process.env.DISCORD_TOKEN = 'test-token';
+    delete process.env.ALLOW_RESPOND_TO_BOTS_COMMAND;
+
+    const { loadConfig } = await import('../src/config.js');
+    const config = loadConfig();
+
+    expect(config.discord.allowRespondToBotsCommand).toBe(true);
+  });
+
+  it('should disable allowRespondToBotsCommand when ALLOW_RESPOND_TO_BOTS_COMMAND=false', async () => {
+    process.env.DISCORD_TOKEN = 'test-token';
+    process.env.ALLOW_RESPOND_TO_BOTS_COMMAND = 'false';
+
+    const { loadConfig } = await import('../src/config.js');
+    const config = loadConfig();
+
+    expect(config.discord.allowRespondToBotsCommand).toBe(false);
+  });
+
+  it('should enable skipPermissions by default', async () => {
+    process.env.DISCORD_TOKEN = 'test-token';
+    delete process.env.SKIP_PERMISSIONS;
+
+    const { loadConfig } = await import('../src/config.js');
+    const config = loadConfig();
+
+    expect(config.agent.config.skipPermissions).toBe(true);
+  });
+
+  it('should enable skipPermissions when SKIP_PERMISSIONS=true', async () => {
+    process.env.DISCORD_TOKEN = 'test-token';
+    process.env.SKIP_PERMISSIONS = 'true';
+
+    const { loadConfig } = await import('../src/config.js');
+    const config = loadConfig();
+
+    expect(config.agent.config.skipPermissions).toBe(true);
+  });
+
+  it('should disable skipPermissions when SKIP_PERMISSIONS=false', async () => {
+    process.env.DISCORD_TOKEN = 'test-token';
+    process.env.SKIP_PERMISSIONS = 'false';
+
+    const { loadConfig } = await import('../src/config.js');
+    const config = loadConfig();
+
+    expect(config.agent.config.skipPermissions).toBe(false);
   });
 });
