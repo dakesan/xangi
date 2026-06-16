@@ -1,7 +1,10 @@
 /**
  * AIエージェントに渡す環境変数のホワイトリスト
  * ここに記載された変数のみ CLI/exec プロセスに渡される
- * シークレット（トークン・APIキー等）は絶対に追加しないこと
+ * シークレット（Discord/Slack トークン・他サービスの API キー等）は絶対に追加しないこと。
+ * 例外: エージェント CLI 自身の認証トークン（CLAUDE_CODE_OAUTH_TOKEN / ANTHROPIC_API_KEY）は、
+ * ヘッドレス常駐（launchd/systemd）で login Keychain にアクセスできず認証できないため、
+ * エージェントが動作するのに必須なので通す。
  */
 export const ALLOWED_ENV_KEYS = [
   // シェル基本環境
@@ -26,6 +29,9 @@ export const ALLOWED_ENV_KEYS = [
   'DATA_DIR',
   'XANGI_TOOL_SERVER',
   'XANGI_CHANNEL_ID',
+  // エージェント CLI 自身の認証（ヘッドレス常駐で Keychain 不可のため env 経由で渡す）
+  'CLAUDE_CODE_OAUTH_TOKEN',
+  'ANTHROPIC_API_KEY',
 ];
 
 /**
