@@ -87,6 +87,33 @@ function resolveCandidate(raw: string, workspaceRoot: string): string | null {
 }
 
 /**
+ * 捕捉したトークンが「パスらしい」かを判定する。マーカー語（MEDIA: 等）を
+ * 地の文で言及しただけのケース（例: コロンの直後に日本語が続く文章）を
+ * 添付候補・除去対象から除外し、誤検知・本文の誤削除を防ぐ。
+ *
+ * パスらしいと見なす条件（いずれか）:
+ * - file:// で始まる
+ * - 絶対パス（/）またはホーム（~）で始まる
+ * - パス区切り（/）を含む
+ * - 末尾が拡張子（.png / .pdf など 1〜8 文字の英数字）
+ *
+ * 上記を満たさない素のトークン（例: 「説明に」「添付として」）はマーカーとして扱わない。
+ */
+function looksLikePath(raw: string): boolean {
+  let p = raw.trim();
+  p = p
+    .replace(/^['"<(]+/, '')
+    .replace(/['">)]+$/, '')
+    .trim();
+  if (!p) return false;
+  if (p.startsWith('file://')) return true;
+  if (/^[/~]/.test(p)) return true;
+  if (p.includes('/')) return true;
+  if (/\.[A-Za-z0-9]{1,8}$/.test(p)) return true;
+  return false;
+}
+
+/**
  * resolved が allowedRoots のいずれかの subtree 内にある「実在ファイル」かを
  * realpath ベースで検査する。realpath を使うことで `..` や symlink による
  * サンドボックス脱出も防ぐ。戻り値は canonical な realpath（重複排除のため）。
@@ -127,6 +154,7 @@ export function extractFilePaths(text: string, workspaceRootOverride?: string): 
 
   const found = new Set<string>();
   const consider = (raw: string) => {
+    if (!looksLikePath(raw)) return;
     const resolved = resolveCandidate(raw, workspaceRoot);
     if (!resolved) return;
     const real = realFileWithinRoots(resolved, broadRoots);
@@ -176,8 +204,10 @@ export function resolveAttachmentPath(raw: string, workspaceRootOverride?: strin
  */
 export function stripFilePaths(text: string): string {
   return text
-    .replace(/MEDIA:\s*[^\s\n]+/g, '')
-    .replace(/\[(?:IMAGE|FILE|VIDEO|AUDIO|MEDIA):\s*[^\]\n]+\]/gi, '')
+    .replace(/MEDIA:\s*([^\s\n]+)/g, (m, p1) => (looksLikePath(p1) ? '' : m))
+    .replace(/\[(?:IMAGE|FILE|VIDEO|AUDIO|MEDIA):\s*([^\]\n]+)\]/gi, (m, p1) =>
+      looksLikePath(p1) ? '' : m
+    )
     .replace(/!\[[^\]]*\]\(\s*[^)\s]+\s*\)/g, '')
     .replace(/\n{3,}/g, '\n\n')
     .trim();
@@ -203,6 +233,8 @@ export function hasUnresolvedMediaMarker(text: string, workspaceRootOverride?: s
       const raw = match[1].trim();
       // http(s)/data URL は添付対象外なので「生成失敗」ではない（誤検知を防ぐ）
       if (/^(?:https?|data):/i.test(raw)) continue;
+      // パスらしくないトークン（地の文での MEDIA: 言及等）はマーカー扱いしない
+      if (!looksLikePath(raw)) continue;
       const resolved = resolveCandidate(raw, workspaceRoot);
       if (!resolved) continue;
       if (!realFileWithinRoots(resolved, broadRoots)) return true;

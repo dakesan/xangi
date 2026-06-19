@@ -146,6 +146,12 @@ describe('extractFilePaths', () => {
       rmSync(extraDir, { recursive: true, force: true });
     }
   });
+
+  it('ignores a MEDIA: marker whose token is not path-like (prose mention)', () => {
+    // 地の文で「MEDIA:」に日本語が続くだけのケースは添付候補にしない
+    expect(extractFilePaths('MEDIA: 説明に', workspace)).toEqual([]);
+    expect(extractFilePaths('この MEDIA: 添付として扱う', workspace)).toEqual([]);
+  });
 });
 
 describe('resolveAttachmentPath', () => {
@@ -210,6 +216,15 @@ describe('stripFilePaths', () => {
   it('collapses 3+ newlines left behind', () => {
     expect(stripFilePaths('a\nMEDIA:/x/y.png\n\n\n\nb')).toBe('a\n\nb');
   });
+
+  it('keeps prose that merely mentions MEDIA: (non-path token, not a marker)', () => {
+    // 半角コロン後が日本語の地の文は本文から削除しない
+    expect(stripFilePaths('これは MEDIA: の説明です')).toBe('これは MEDIA: の説明です');
+  });
+
+  it('keeps prose mentioning a bracket marker label with non-path token', () => {
+    expect(stripFilePaths('[IMAGE: みたいな書き方]')).toBe('[IMAGE: みたいな書き方]');
+  });
 });
 
 describe('buildPromptWithAttachments', () => {
@@ -265,6 +280,12 @@ describe('hasUnresolvedMediaMarker', () => {
 
   it('returns false for plain text with no markers', () => {
     expect(hasUnresolvedMediaMarker('画像は作れなかったよ', workspace)).toBe(false);
+  });
+
+  it('returns false when MEDIA: is followed by non-path prose (mention, not a marker)', () => {
+    // 添付機構を地の文で説明しただけでは「添付失敗」と誤検知しない
+    expect(hasUnresolvedMediaMarker('MEDIA: の説明をします', workspace)).toBe(false);
+    expect(hasUnresolvedMediaMarker('この [IMAGE: みたいな話] をする', workspace)).toBe(false);
   });
 });
 
