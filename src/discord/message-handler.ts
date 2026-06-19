@@ -1,6 +1,7 @@
 import { Events, Message, Client, ActionRowBuilder, ButtonBuilder } from 'discord.js';
 import type { Config } from '../config.js';
 import type { AgentRunner } from '../agent-runner.js';
+import type { BackendResolver } from '../backend-resolver.js';
 import { formatAgentErrorForUser, shouldSendErrorFollowUp } from '../errors.js';
 import { consumeRestartNote } from '../restart-note.js';
 import { ClaudeCodeRunner } from '../claude-code.js';
@@ -48,7 +49,8 @@ export async function processPrompt(
   prompt: string,
   skipPermissions: boolean,
   channelId: string,
-  config: Config
+  config: Config,
+  resolver: BackendResolver
 ): Promise<string | null> {
   let replyMessage: Message | null = null;
   const toolHistory: string[] = []; // 完了後に表示する短いツール履歴
@@ -275,9 +277,16 @@ export async function processPrompt(
 
     // 最初のパートは既存のreplyMessageを編集して送信
     const firstChunks = splitMessage(messageParts[0], DISCORD_SAFE_LENGTH);
+    // idle ボタンに現在の model/effort をハイライト表示するため解決結果を取得
+    const resolvedForButtons = resolver.resolve(channelId);
     await replyMessage!.edit({
       content: firstChunks[0] || '✅',
-      ...(showButtons && { components: [createCompletedButtons({ showTools: showToolsButton })] }),
+      ...(showButtons && {
+        components: createCompletedButtons({
+          showTools: showToolsButton,
+          current: { model: resolvedForButtons.model, effort: resolvedForButtons.effort },
+        }),
+      }),
     });
     if ('send' in message.channel) {
       const channel = message.channel as unknown as {
@@ -403,6 +412,7 @@ export interface MessageHandlerDeps {
   config: Config;
   agentRunner: AgentRunner;
   workdir: string;
+  resolver: BackendResolver;
 }
 
 /**
@@ -411,7 +421,7 @@ export interface MessageHandlerDeps {
  * - MessageUpdate / MessageDelete: ユーザ操作を transcript jsonl に同期する
  */
 export function registerDiscordMessageHandlers(deps: MessageHandlerDeps): void {
-  const { client, config, agentRunner, workdir } = deps;
+  const { client, config, agentRunner, workdir, resolver } = deps;
 
   // チャンネル単位の処理中ロック
   const processingChannels = new Set<string>();
@@ -606,7 +616,15 @@ export function registerDiscordMessageHandlers(deps: MessageHandlerDeps): void {
 
     processingChannels.add(channelId);
     try {
-      await processPrompt(message, agentRunner, prompt, skipPermissions, channelId, config);
+      await processPrompt(
+        message,
+        agentRunner,
+        prompt,
+        skipPermissions,
+        channelId,
+        config,
+        resolver
+      );
     } finally {
       processingChannels.delete(channelId);
     }

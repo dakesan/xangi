@@ -27,7 +27,12 @@ import {
   type Platform,
   type ScheduleType,
 } from '../scheduler.js';
-import { discordToolHistoryByMessageId } from './ui.js';
+import {
+  discordToolHistoryByMessageId,
+  createCompletedButtons,
+  MODEL_PRESETS,
+  EFFORT_PRESETS,
+} from './ui.js';
 
 /** スキル一覧を保持する可変参照。`/skills` での再読込を呼び出し元と共有する */
 export interface SkillsRef {
@@ -514,6 +519,57 @@ export function createInteractionHandler(
         const approvalId = interaction.customId.replace('xangi_deny_', '');
         resolveApproval(approvalId, false);
         await interaction.update({ content: '❌ 拒否しました', components: [] }).catch(() => {});
+        return;
+      }
+
+      // モデル切替プリセット (Opus 4.8 / 4.7)
+      const modelPreset = MODEL_PRESETS.find((p) => p.id === interaction.customId);
+      if (modelPreset) {
+        const existing = resolver.getChannelOverride(channelId) ?? {};
+        resolver.setChannelOverride(channelId, { ...existing, model: modelPreset.model });
+        const resolved = resolver.resolve(channelId);
+        const showTools = discordToolHistoryByMessageId.has(interaction.message.id);
+        await interaction
+          .update({
+            components: createCompletedButtons({
+              showTools,
+              current: { model: resolved.model, effort: resolved.effort },
+            }),
+          })
+          .catch(() => {});
+        await interaction
+          .followUp({
+            content: `🧠 モデルを **${modelPreset.label}** に設定しました`,
+            ephemeral: true,
+          })
+          .catch(() => {});
+        return;
+      }
+
+      // Thinking Effort 切替プリセット (Extra High / High / Medium)
+      const effortPreset = EFFORT_PRESETS.find((p) => p.id === interaction.customId);
+      if (effortPreset) {
+        const existing = resolver.getChannelOverride(channelId) ?? {};
+        resolver.setChannelOverride(channelId, {
+          ...existing,
+          effort: effortPreset.effort as EffortLevel,
+        });
+        const resolved = resolver.resolve(channelId);
+        const showTools = discordToolHistoryByMessageId.has(interaction.message.id);
+        await interaction
+          .update({
+            components: createCompletedButtons({
+              showTools,
+              current: { model: resolved.model, effort: resolved.effort },
+            }),
+          })
+          .catch(() => {});
+        await interaction
+          .followUp({
+            content: `🧠 Thinking Effort を **${effortPreset.label}** に設定しました`,
+            ephemeral: true,
+          })
+          .catch(() => {});
         return;
       }
 

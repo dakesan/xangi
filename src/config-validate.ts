@@ -141,7 +141,7 @@ export class EnvValidator {
 }
 
 const VALID_BACKENDS = ['claude-code', 'codex', 'gemini', 'cursor', 'local-llm'] as const;
-const VALID_EFFORTS = ['low', 'medium', 'high', 'max'] as const;
+const VALID_EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'] as const;
 const VALID_LLM_MODES = ['agent', 'lite', 'chat'] as const;
 
 export interface ChannelOverrideIssue {

@@ -298,7 +298,7 @@ async function main() {
     });
 
     // メッセージ系イベント (MessageCreate / MessageUpdate / MessageDelete) を登録
-    registerDiscordMessageHandlers({ client, config, agentRunner, workdir });
+    registerDiscordMessageHandlers({ client, config, agentRunner, workdir, resolver });
 
     // Discordボットを起動
     await client.login(config.discord.token);

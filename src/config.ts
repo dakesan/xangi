@@ -24,7 +24,7 @@ export interface AgentConfig {
   platform?: ChatPlatform;
 }
 
-export type EffortLevel = 'low' | 'medium' | 'high' | 'max';
+export type EffortLevel = 'low' | 'medium' | 'high' | 'xhigh' | 'max';
 
 export interface Config {
   discord: {

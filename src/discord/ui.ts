@@ -68,22 +68,76 @@ export function getDiscordTimeoutInfoFor(
   return { remainingMs, canExtend, extendEnabled: TIMEOUT_EXTEND_ENABLED };
 }
 
-/** 完了後に表示するボタン群 */
+/**
+ * モデル切替プリセット (customId -> 実モデル名)。
+ * idle ボタン描画と click ハンドラ (slash-commands.ts) で共有する。
+ * model 値は `claude --model` にそのまま渡る full name。
+ */
+export const MODEL_PRESETS = [
+  { id: 'xangi_set_model_opus48', label: 'Opus 4.8', model: 'claude-opus-4-8' },
+  { id: 'xangi_set_model_opus47', label: 'Opus 4.7', model: 'claude-opus-4-7' },
+] as const;
+
+/**
+ * Thinking Effort 切替プリセット (customId -> `--effort` 値)。
+ * effort 値は `claude --effort` が受理する low/medium/high/xhigh/max のサブセット。
+ */
+export const EFFORT_PRESETS = [
+  { id: 'xangi_set_effort_xhigh', label: 'Extra High', effort: 'xhigh' },
+  { id: 'xangi_set_effort_high', label: 'High', effort: 'high' },
+  { id: 'xangi_set_effort_medium', label: 'Medium', effort: 'medium' },
+] as const;
+
+/**
+ * 完了後 (idle 状態) に表示するボタン群。
+ * 1 行目: New (+ Tools) / 2 行目: モデル切替 / 3 行目: Thinking Effort 切替。
+ * current を渡すと現在の選択肢を Primary でハイライトする。
+ */
 export function createCompletedButtons(options?: {
   showTools?: boolean;
-}): ActionRowBuilder<ButtonBuilder> {
-  const row = new ActionRowBuilder<ButtonBuilder>().addComponents(
+  current?: { model?: string; effort?: string };
+}): ActionRowBuilder<ButtonBuilder>[] {
+  const rows: ActionRowBuilder<ButtonBuilder>[] = [];
+  const current = options?.current;
+
+  const actionRow = new ActionRowBuilder<ButtonBuilder>().addComponents(
     new ButtonBuilder().setCustomId('xangi_new').setLabel('New').setStyle(ButtonStyle.Secondary)
   );
   if (options?.showTools) {
-    row.addComponents(
+    actionRow.addComponents(
       new ButtonBuilder()
         .setCustomId('xangi_tools')
         .setLabel('Tools')
         .setStyle(ButtonStyle.Secondary)
     );
   }
-  return row;
+  rows.push(actionRow);
+
+  // モデル切替行
+  const modelRow = new ActionRowBuilder<ButtonBuilder>();
+  for (const p of MODEL_PRESETS) {
+    modelRow.addComponents(
+      new ButtonBuilder()
+        .setCustomId(p.id)
+        .setLabel(p.label)
+        .setStyle(current?.model === p.model ? ButtonStyle.Primary : ButtonStyle.Secondary)
+    );
+  }
+  rows.push(modelRow);
+
+  // Thinking Effort 切替行
+  const effortRow = new ActionRowBuilder<ButtonBuilder>();
+  for (const p of EFFORT_PRESETS) {
+    effortRow.addComponents(
+      new ButtonBuilder()
+        .setCustomId(p.id)
+        .setLabel(p.label)
+        .setStyle(current?.effort === p.effort ? ButtonStyle.Primary : ButtonStyle.Secondary)
+    );
+  }
+  rows.push(effortRow);
+
+  return rows;
 }
 
 /**
